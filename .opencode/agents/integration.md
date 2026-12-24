@@ -1,7 +1,6 @@
 ---
 description: Independently approves candidates and prepares approved pull requests for safe integration
 mode: primary
-model: opencode-go/subq-savant-1.4-free
 permissions:
   - action: shell
     resource: "*"

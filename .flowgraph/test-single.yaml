@@ -1,0 +1,25 @@
+version: 1
+name: test-single
+description: Manual test for executionMode single on the active session
+executionMode: single
+entry: implement
+
+limits:
+  max_steps: 4
+  timeout_seconds: 1800
+  node_timeout_seconds: 600
+  max_result_retries: 2
+  max_recovery_attempts: 3
+  max_repeat_transitions: 3
+
+nodes:
+  implement:
+    agent: code
+    next: review
+
+  review:
+    agent: review
+    routes:
+      approved: complete
+      changes_requested: implement
+      blocked: fail

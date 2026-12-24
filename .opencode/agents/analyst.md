@@ -1,7 +1,6 @@
 ---
 description: Investigates requests and defines the smallest actionable implementation
 mode: primary
-model: opencode-go/subq-savant-1.4-free
 permissions:
   - action: shell
     resource: "*"

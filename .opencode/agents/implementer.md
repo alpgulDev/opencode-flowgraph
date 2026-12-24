@@ -1,7 +1,6 @@
 ---
 description: Implements, verifies and commits scoped changes
 mode: primary
-model: opencode-go/muse-ember-1.1-free#high
 permissions:
   - action: shell
     resource: "*"

@@ -32,6 +32,14 @@ const EXPECTED_WORKFLOWS: Record<string, {
       quality: { approved: "complete", changes_requested: "implementer", needs_definition: "analyst", blocked: "fail", retryable: "quality" },
     },
   },
+  "test-single": {
+    entry: "implement",
+    maxSteps: 4,
+    routes: {
+      implement: { next: "review" },
+      review: { approved: "complete", changes_requested: "implement", blocked: "fail" },
+    },
+  },
 }
 
 type Package = { version: string; scripts: Record<string, string> }
@@ -95,8 +103,8 @@ function auditAgent(id: string, source: string, scripts: readonly string[]): str
     issues.push(`${id}: workflow agent must be mode primary or all`)
   }
   const model = modelReference(data)
-  if (model === undefined || !/^[^/\s#]+\/[^#\s]+(?:#[A-Za-z0-9._-]+)?$/u.test(model)) {
-    issues.push(`${id}: missing or invalid model reference`)
+  if (model !== undefined && !/^[^/\s#]+\/[^#\s]+(?:#[A-Za-z0-9._-]+)?$/u.test(model)) {
+    issues.push(`${id}: invalid model reference`)
   }
   for (const required of REQUIRED_DOC_REFERENCES[id] ?? []) {
     if (!source.includes(required)) issues.push(`${id}: must reference ${required}`)
@@ -153,7 +161,7 @@ describe("native agent workflow consistency", () => {
   it("references only existing repository paths and defined package scripts", () => {
     const scripts = Object.keys(readPackage().scripts)
     const agents = loadAgents()
-    expect([...agents.keys()].sort()).toEqual(["analyst", "implementer", "integration", "quality"])
+    expect([...agents.keys()].sort()).toEqual(["analyst", "code", "implementer", "integration", "quality", "review"])
 
     const issues = [...agents].flatMap(([id, agent]) => auditAgent(id, agent.source, scripts))
     expect(issues).toEqual([])

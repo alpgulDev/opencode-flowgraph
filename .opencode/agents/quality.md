@@ -1,7 +1,6 @@
 ---
 description: Reviews committed implementation for material defects
 mode: primary
-model: opencode-go/subq-savant-1.4-free
 permissions:
   - action: shell
     resource: "*"

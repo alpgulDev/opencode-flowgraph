@@ -13,7 +13,7 @@ limits:
 
 nodes:
   analyst:
-    agent: analyst
+    agent: code
     retry_on: [retryable]
     routes:
       retryable: analyst
@@ -22,7 +22,7 @@ nodes:
       blocked: fail
 
   implementer:
-    agent: implementer
+    agent: code
     retry_on: [retryable]
     routes:
       retryable: implementer
@@ -31,7 +31,7 @@ nodes:
       blocked: fail
 
   quality:
-    agent: quality
+    agent: review
     retry_on: [retryable]
     routes:
       retryable: quality

@@ -4,6 +4,8 @@ import { parseWorkflowSource } from "../../src/workflow/loader.js"
 import { WorkflowSchema } from "../../src/workflow/schema.js"
 import { reservedSnapshotNodeConflict } from "../../src/execution/checkpoint.js"
 import { RunRecordSchema, type RunRecord } from "../../src/state/types.js"
+import { StorageKeys } from "../../src/state/keys.js"
+import { sha256 } from "../../src/util/hash.js"
 import { zeroUsage } from "../../src/execution/results.js"
 
 class MemoryStorage implements StoragePort {
@@ -252,5 +254,37 @@ describe("WorkflowStore", () => {
     await store.removeRunHarness("prj_1", run.runID)
     expect(await store.getRunHarness("prj_1", run.runID)).toBeUndefined()
     expect(await store.getRun("prj_1", run.runID)).toBeDefined()
+  })
+
+  it("deletes a run record together with every run-scoped sidecar", async () => {
+    const storage = new MemoryStorage()
+    const store = new WorkflowStore(storage)
+    const run = await store.createRun(runRecord())
+    const other = await store.createRun(runRecord({ runID: "run_0000000002_abcdef", requestID: "req-2" }))
+    await store.putSource("prj_1", run.runID, "version: 1")
+    await store.putSource("prj_1", other.runID, "version: 1")
+    await store.putRunHarness("prj_1", run.runID, { id: "opencode" })
+    await store.putRunContext("prj_1", run.runID, { schemaVersion: 1, contextID: "ctx-1" })
+    const sharedSessionKey = StorageKeys.runSharedSession("prj_1", run.runID)
+    await storage.set(sharedSessionKey, { schemaVersion: 1, sessionRef: "sess_1", source: "explicit", at: 1_000 })
+    await store.setIdempotency("prj_1", sha256(run.requestID), run.runID)
+    const childKeys = [
+      StorageKeys.step("prj_1", run.runID, "step_000001_a001"),
+      StorageKeys.report("prj_1", run.runID, "step_000001_a001"),
+      StorageKeys.runReuse("prj_1", run.runID, "step_000001_a001"),
+    ]
+    for (const key of childKeys) await storage.set(key, { probe: true })
+
+    expect(await store.deleteRun("prj_1", run.runID)).toBe(true)
+    expect(await store.getRun("prj_1", run.runID)).toBeUndefined()
+    expect((await store.listRuns("prj_1")).map((item) => item.runID)).toEqual([other.runID])
+    expect(await store.getSource("prj_1", run.runID)).toBeUndefined()
+    expect(await store.getRunHarness("prj_1", run.runID)).toBeUndefined()
+    expect(await store.getRunContext("prj_1", run.runID)).toBeUndefined()
+    expect(await storage.get(sharedSessionKey)).toBeUndefined()
+    expect(await store.getIdempotency("prj_1", sha256(run.requestID))).toBeUndefined()
+    for (const key of childKeys) expect(await storage.get(key)).toBeUndefined()
+    expect(await store.getSource("prj_1", other.runID)).toBe("version: 1")
+    expect(await store.deleteRun("prj_1", run.runID)).toBe(false)
   })
 })

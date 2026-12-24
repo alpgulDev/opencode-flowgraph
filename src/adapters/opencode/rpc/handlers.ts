@@ -191,5 +191,16 @@ export function createRpcHandlers(service: WorkflowService, capabilities: Capabi
         throw toRpcError(context, error)
       }
     },
+
+    deleteRun: async (
+      input: { runID: string; expectedRevision: number },
+      context: ErrorContext,
+    ) => {
+      try {
+        return await service.deleteRun(input.runID, input.expectedRevision)
+      } catch (error) {
+        throw toRpcError(context, error)
+      }
+    },
   } satisfies Record<keyof typeof FlowgraphRpc.methods, unknown>
 }

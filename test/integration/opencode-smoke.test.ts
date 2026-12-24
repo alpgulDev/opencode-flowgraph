@@ -256,6 +256,15 @@ nodes:
       const cancelled = await until(cancelID, (run) => run.status === "cancelled")
       expect(cancelled.status).toBe("cancelled")
       expect((await getRun(cancelID)).resumable).toBe(false)
+
+      const deletedRun = await route(server, "deleteRun", {
+        runID: cancelID,
+        expectedRevision: cancelled.revision,
+      }) as { deleted: boolean }
+      expect(deletedRun.deleted).toBe(true)
+      const listed = await route(server, "listRuns", { limit: 50 }) as { runs: Array<{ runID: string }> }
+      expect(listed.runs.map((run) => run.runID)).not.toContain(cancelID)
+      await expect(getRun(cancelID)).rejects.toThrow(/not found/i)
     } finally {
       await server.stop().catch(() => undefined)
       await fs.rm(dir, { recursive: true, force: true })

@@ -117,6 +117,10 @@ To end a run, wait until the owning job has exited, then use:
 flowgraph cancel <run-id> --harness copilot --copilot-permission-policy deny --json
 ```
 
+To remove a finished run record from `runs` permanently, use
+`flowgraph delete-run <run-id>` with the same harness flags. It only accepts
+`completed`, `failed`, or `cancelled` runs and never deletes native sessions.
+
 Report interruption, pause, cancellation, and resumption as different outcomes.
 Never claim a graceful pause when the user stopped the terminal.
 

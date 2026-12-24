@@ -14,6 +14,7 @@ describe("flowgraph RPC contract", () => {
       [
         "cancelRun",
         "capabilities",
+        "deleteRun",
         "deleteWorkflow",
         "findRun",
         "getRun",
@@ -44,6 +45,14 @@ describe("flowgraph RPC contract", () => {
       (FlowgraphRpc.methods.getRunGraph.input as unknown as z.ZodTypeAny).safeParse({ runID: "run_1" }).success,
     ).toBe(true)
     expect(schema.safeParse({ workflowID: "sample", objective: "", requestID: "r1" }).success).toBe(false)
+  })
+
+  it("validates deleteRun input", () => {
+    const schema = FlowgraphRpc.methods.deleteRun.input as unknown as z.ZodTypeAny
+    expect(schema.safeParse({ runID: "run_1", expectedRevision: 3 }).success).toBe(true)
+    expect(schema.safeParse({ runID: "run_1" }).success).toBe(false)
+    expect(schema.safeParse({ runID: "run_1", expectedRevision: -1 }).success).toBe(false)
+    expect(schema.safeParse({ runID: "run_1", expectedRevision: 3, extra: true }).success).toBe(false)
   })
 
   it("validates respondRun input", () => {

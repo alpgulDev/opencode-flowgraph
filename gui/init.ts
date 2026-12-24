@@ -25,6 +25,7 @@ import {
   graphControlTitle,
   harnessLines,
   harnessWarnings,
+  isTerminalRunStatus,
   jsonData,
   legacyReadOnlyPanelLine,
   listLocatedRuns,
@@ -669,6 +670,34 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  async function removeRun(state: PanelState) {
+    const value = state.graph
+    if (!value || readOnlyRun(value) || !isTerminalRunStatus(value.status)) return
+    const ok = await Dialog.ConfirmAsync({
+      title: "Delete workflow run?",
+      body: "This permanently removes the run record. Native sessions are kept.",
+      confirmLabel: "Delete run",
+      cancelLabel: "Keep run",
+      destructive: true,
+    })
+    if (!ok) return
+    try {
+      await rpcFor(state.serverId).deleteRun(
+        { runID: value.runID, expectedRevision: value.revision },
+        rpcOptions(state),
+      )
+      stopWatcher(state)
+      state.graph = undefined
+      state.runID = undefined
+      state.error = undefined
+      state.loading = false
+      toast("Workflow run deleted.", "success")
+      updateIfActive(state)
+    } catch (cause) {
+      toastError(cause, "Delete failed")
+    }
+  }
+
   function warningLine(text: string, key: string): UiNode {
     return ui.text(text, { key, size: 11, color: "status-warning", wrap: true, w: "full" })
   }
@@ -939,6 +968,17 @@ export default plugin.defineWindow((ctx) => {
             help,
             onPress: view.Handler(() => {
               void cancel(state)
+            }),
+          }),
+          ui.button({
+            key: "delete-run",
+            text: "Delete",
+            size: "small",
+            variant: "outline",
+            disabled: !isTerminalRunStatus(value.status) || locked,
+            help,
+            onPress: view.Handler(() => {
+              void removeRun(state)
             }),
           }),
         ]),

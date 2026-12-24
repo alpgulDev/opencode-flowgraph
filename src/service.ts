@@ -16,7 +16,7 @@ import { RunOwnershipError } from "./state/concurrency.js"
 import { KeyedMutex } from "./util/mutex.js"
 import { activeSteps, blockersOf, definitionOf, executionBudget, executionElapsed, initialize, projectCheckpoint, reviewGateID } from "./execution/checkpoint.js"
 import { supervisionOutput } from "./supervision.js"
-import { recoveryCheckpointRequiresConfirmation, runControls } from "./execution/lifecycle.js"
+import { isTerminalStatus, recoveryCheckpointRequiresConfirmation, runControls } from "./execution/lifecycle.js"
 import { newRunID } from "./util/ids.js"
 import { sha256 } from "./util/hash.js"
 import { errorMessage } from "./util/redact.js"
@@ -587,6 +587,31 @@ export class WorkflowService {
     const run = await this.requireRun(runID)
     const updated = await this.runner.cancel(this.project.id, run.runID, expectedRevision, requestID)
     return summaryOf(updated)
+  }
+
+  /**
+   * Permanently deletes a finished run record and its run-scoped sidecars.
+   * Only terminal runs owned by this harness can be deleted; native sessions
+   * and conversation history are never touched. Because the idempotency
+   * index entry is removed with the run, the same client requestID may start
+   * a fresh run afterwards.
+   */
+  async deleteRun(runID: string, expectedRevision: number): Promise<{ deleted: true }> {
+    const run = await this.requireRun(runID)
+    const owner = await this.store.getRunHarness(this.project.id, run.runID)
+    const access = runHarnessAccess(owner, this.harness.capabilities)
+    if (!access.owned) throw new NotResumableError(access.message)
+    if (await this.runner.ownedByOtherController(run)) throw new RunOwnershipError()
+    if (run.revision !== expectedRevision) throw new RevisionConflictError(run.revision)
+    if (!isTerminalStatus(run.status)) {
+      throw new InvalidStateError(
+        "only a completed, failed, or cancelled run can be deleted; cancel the run first",
+      )
+    }
+    if (!(await this.store.deleteRun(this.project.id, run.runID))) {
+      throw new WorkflowNotFoundError(runID)
+    }
+    return { deleted: true }
   }
 
   /**

@@ -316,6 +316,8 @@ export function createFlowgraphMcpServer<C extends McpHostContext>(host: McpHost
       }
       case "flowgraph_cancel":
         return text(await api.cancelRun(String(args.runID), randomUUID(), Number(args.expectedRevision)))
+      case "flowgraph_delete":
+        return text(await api.deleteRun(String(args.runID), Number(args.expectedRevision)))
       case "flowgraph_respond": {
         const detail = await api.getRun(String(args.runID))
         const blocker = detail.blockers?.find((item) => item.type === "human_input")
@@ -463,6 +465,10 @@ export function createFlowgraphMcpServer<C extends McpHostContext>(host: McpHost
     description: "Cancel a workflow and report whether native work stopped.",
     inputSchema: controlSchema,
   }, toolHandler("flowgraph_cancel"))
+  server.registerTool("flowgraph_delete", {
+    description: "Permanently delete a finished (completed, failed, or cancelled) workflow run record. Native sessions are kept.",
+    inputSchema: controlSchema,
+  }, toolHandler("flowgraph_delete"))
   server.registerTool("flowgraph_respond", {
     description: "Ask the user to choose an outcome for a blocked human workflow step.",
     inputSchema: schema({ runID: z.string() }),

@@ -219,6 +219,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         "flowgraph_pause",
         "flowgraph_resume",
         "flowgraph_cancel",
+        "flowgraph_delete",
         "flowgraph_respond",
       ])
       const graphTool = (listed.tools as Message[]).find((tool) => tool.name === GRAPH_TOOL_NAME)

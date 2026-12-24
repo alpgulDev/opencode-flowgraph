@@ -113,6 +113,13 @@ export const DeleteWorkflowInputSchema = z
   })
   .strict()
 export const DeleteWorkflowOutputSchema = z.object({ deleted: z.literal(true) }).strict()
+export const DeleteRunInputSchema = z
+  .object({
+    runID: z.string().min(1).max(64),
+    expectedRevision: z.number().int().nonnegative(),
+  })
+  .strict()
+export const DeleteRunOutputSchema = z.object({ deleted: z.literal(true) }).strict()
 
 export const RunGraphNodeStateSchema = z.enum(["pending", "active", "completed", "failed", "paused"])
 export const RunGraphNodeSchema = z
@@ -320,3 +327,4 @@ export type RunGraphEdge = z.infer<typeof RunGraphEdgeSchema>
 export type RunDetailView = z.infer<typeof RunDetailSchema>
 export type StepView = z.infer<typeof StepRecordSchema>
 export type RunControlOutput = z.infer<typeof RunControlOutputSchema>
+export type DeleteRunOutput = z.infer<typeof DeleteRunOutputSchema>

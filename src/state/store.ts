@@ -1,4 +1,5 @@
 import { KeyedMutex } from "../util/mutex.js"
+import { sha256 } from "../util/hash.js"
 import { normalizeRunRecord } from "../execution/checkpoint.js"
 import { StorageKeys } from "./keys.js"
 import {
@@ -207,6 +208,45 @@ export class WorkflowStore {
     const parsed = RunRecordSchema.parse(normalizeRunRecord(run))
     await this.storage.set(StorageKeys.run(parsed.project.id, parsed.runID), jsonClone(parsed))
     return parsed
+  }
+
+  /**
+   * Removes one run record and every run-scoped sidecar: steps, reports,
+   * reuse waits, the stored source, harness/context/shared-session sidecars,
+   * and the idempotency index entry for its client request. Session
+   * associations and workflow backups are not run-scoped and are kept.
+   * Storage has no transactions, so child keys are removed first and the run
+   * record last; a crash mid-delete can strand invisible children but never
+   * resurrects a listed run. Returns false when the run does not exist.
+   */
+  async deleteRun(projectID: string, runID: string): Promise<boolean> {
+    return this.mutex.run(`run:${runID}`, async () => {
+      const run = await this.readSchema(StorageKeys.run(projectID, runID), RunRecordSchema)
+      if (!run) return false
+      const childKeys: string[] = []
+      const prefixes = [
+        StorageKeys.stepsPrefix(projectID, runID),
+        StorageKeys.reportsPrefix(projectID, runID),
+        StorageKeys.runReusePrefix(projectID, runID),
+      ]
+      for (const prefix of prefixes) {
+        let after: string | undefined
+        for (;;) {
+          const page = await this.storage.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 500 })
+          for (const entry of page.entries) childKeys.push(entry.key)
+          if (page.next === undefined || page.entries.length === 0) break
+          after = page.next
+        }
+      }
+      for (const key of childKeys) await this.storage.remove(key)
+      await this.storage.remove(StorageKeys.source(projectID, runID))
+      await this.storage.remove(StorageKeys.runHarness(projectID, runID))
+      await this.storage.remove(StorageKeys.runContext(projectID, runID))
+      await this.storage.remove(StorageKeys.runSharedSession(projectID, runID))
+      await this.storage.remove(StorageKeys.run(projectID, runID))
+      await this.storage.remove(StorageKeys.idem(projectID, sha256(run.requestID)))
+      return true
+    })
   }
 
   /**

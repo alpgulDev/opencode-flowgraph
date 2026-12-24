@@ -141,6 +141,7 @@ describe("Copilot MCP server", () => {
         "flowgraph_pause",
         "flowgraph_resume",
         "flowgraph_cancel",
+        "flowgraph_delete",
         "flowgraph_respond",
         "flowgraph_permission",
         APP_RESPOND_TOOL_NAME,

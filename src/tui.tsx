@@ -76,6 +76,10 @@ function statusMarker(status: RunStatus): string {
   }
 }
 
+function isTerminalRunStatus(status: RunStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled"
+}
+
 function directoryLabel(directory: string): string {
   return directory.split(/[\\/]/u).filter(Boolean).at(-1) ?? directory
 }
@@ -402,6 +406,38 @@ function WorkflowGraph(props: {
     }
   }
 
+  const remove = async () => {
+    if (blockControl()) return
+    const current = graph()
+    const source = props.source()
+    if (!current || !source) return
+    if (!isTerminalRunStatus(current.status)) {
+      toast("Only a finished run can be deleted. Cancel the run first.")
+      return
+    }
+    const ok = await context.ui.dialog.confirm({
+      title: "Delete workflow run?",
+      message: "This permanently removes the run record. Native sessions are kept.",
+      label: { confirm: "Delete run", cancel: "Keep run" },
+    })
+    if (!ok) return
+    try {
+      await source.rpc.deleteRun(
+        { runID: current.runID, expectedRevision: current.revision },
+        { location: { directory: source.directory } },
+      )
+      generation += 1
+      stopWatching?.()
+      stopWatching = undefined
+      setGraph(null)
+      setError(null)
+      setLoading(false)
+      context.ui.toast.show({ message: "Workflow run deleted" })
+    } catch (cause) {
+      context.ui.toast.show({ message: errorDetail(cause, "Delete failed"), variant: "error" })
+    }
+  }
+
   context.keymap.layer(() => ({
     mode: "global",
     priority: 20,
@@ -456,6 +492,12 @@ function WorkflowGraph(props: {
         title: "Cancel workflow run",
         bind: "c",
         run: () => void cancel(),
+      },
+      {
+        id: `flowgraph.${props.id}.delete`,
+        title: "Delete finished workflow run",
+        bind: "d",
+        run: () => void remove(),
       },
     ],
   }))
@@ -600,7 +642,7 @@ function WorkflowGraph(props: {
         })}
         <text> </text>
         <text fg={context.theme.text.faint}>
-          enter active session · s all sessions · p pause/resume · u retry · c cancel · r refresh
+          enter active session · s all sessions · p pause/resume · u retry · c cancel · d delete finished run · r refresh
         </text>
       </box>
     )

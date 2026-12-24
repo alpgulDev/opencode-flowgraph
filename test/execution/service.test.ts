@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { WorkflowService, IdempotencyConflictError, InvalidWorkflowError } from "../../src/service.js"
+import {
+  WorkflowService, IdempotencyConflictError, InvalidStateError, InvalidWorkflowError,
+  RevisionConflictError, WorkflowNotFoundError,
+} from "../../src/service.js"
 import { WorkflowRunner } from "../../src/execution/runner.js"
 import { RunLockManager } from "../../src/state/concurrency.js"
 import { WorkflowStore, type JsonValue } from "../../src/state/store.js"
@@ -275,6 +278,36 @@ nodes:
 
     await service.deleteWorkflow("sample", saved.hash)
     expect((await service.listWorkflows()).workflows).toEqual([])
+  })
+
+  it("deletes only finished runs and frees their request identity", async () => {
+    const { service, store, project } = await setup()
+    const human = `version: 1
+name: approval
+entry: gate
+limits: { max_steps: 2, timeout_seconds: 60 }
+nodes:
+  gate:
+    human: true
+    routes: { approved: complete }
+`
+    await service.saveWorkflow("approval", human, null)
+    const started = await service.startRun("approval", "approve it", "delete-request")
+    await waitForRun(store, project.id, started.runID, (run) => run.status === "blocked" && run.stepCount === 0)
+    const blocked = await service.getRun(started.runID)
+    await expect(service.deleteRun(started.runID, blocked.run.revision)).rejects.toBeInstanceOf(InvalidStateError)
+
+    await service.respondRun(started.runID, "delete-approve", blocked.run.revision, {
+      nodeID: "gate",
+      outcome: "approved",
+    })
+    const finished = await waitForRun(store, project.id, started.runID, (run) => run.status === "completed")
+    await expect(service.deleteRun(started.runID, finished.revision - 1)).rejects.toBeInstanceOf(RevisionConflictError)
+    await expect(service.deleteRun(started.runID, finished.revision)).resolves.toEqual({ deleted: true })
+    expect(await service.listRuns()).toEqual([])
+    expect(await service.findRun("delete-request")).toBeUndefined()
+    await expect(service.getRun(started.runID)).rejects.toBeInstanceOf(WorkflowNotFoundError)
+    await expect(service.deleteRun(started.runID, finished.revision)).rejects.toBeInstanceOf(WorkflowNotFoundError)
   })
 
   it("scopes opaque context identities to idempotency and retires reuse explicitly", async () => {

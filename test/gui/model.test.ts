@@ -9,6 +9,7 @@ import {
   errorDetail,
   graphControlTitle,
   harnessLines,
+  isTerminalRunStatus,
   harnessWarnings,
   listLocatedRuns,
   mermaidMarkdown,
@@ -235,6 +236,7 @@ describe("RPC presentation client", () => {
     const send = vi.fn(async (_rpcId: string, method: string) => {
       if (method === "getRunGraph") return { ok: true, status: 200, json: { output: graph() } }
       if (method === "listRuns") return { ok: true, status: 200, json: { data: { output: { runs: [] } } } }
+      if (method === "deleteRun") return { ok: true, status: 200, json: { output: { deleted: true } } }
       return {
         ok: false,
         status: 400,
@@ -252,6 +254,13 @@ describe("RPC presentation client", () => {
     })
     expect(send).toHaveBeenCalledWith("flowgraph", "getRunGraph", { runID: "run_1" }, { directory: "/root", server: "local" })
     await expect(rpc.listRuns({ limit: 5 })).resolves.toEqual({ runs: [] })
+    await expect(rpc.deleteRun({ runID: "run_1", expectedRevision: 2 })).resolves.toEqual({ deleted: true })
+    expect(send).toHaveBeenCalledWith("flowgraph", "deleteRun", { runID: "run_1", expectedRevision: 2 }, undefined)
+    expect(isTerminalRunStatus("completed")).toBe(true)
+    expect(isTerminalRunStatus("failed")).toBe(true)
+    expect(isTerminalRunStatus("cancelled")).toBe(true)
+    expect(isTerminalRunStatus("running")).toBe(false)
+    expect(isTerminalRunStatus("blocked")).toBe(false)
 
     await expect(rpc.listWorkflows()).rejects.toMatchObject({
       name: "RpcCallError",

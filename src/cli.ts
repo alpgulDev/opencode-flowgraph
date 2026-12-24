@@ -55,6 +55,7 @@ Commands:
   pause <run-id>                   Pause a run
   resume <run-id>                  Resume a run
   cancel <run-id>                  Cancel a run
+  delete-run <run-id>              Delete a finished run record
   respond <run-id> --outcome <outcome>  Answer a human step
   retire-context <context-id>      Deactivate native session reuse for a task context
 
@@ -1097,6 +1098,39 @@ async function controlRun(context: Context, action: "pause" | "resume" | "cancel
   }
 }
 
+async function deleteRun(context: Context): Promise<number> {
+  const runID = context.positionals[0]
+  if (runID === undefined) throw new UsageError("delete-run needs a run ID")
+  if (!adapterSelected(context)) {
+    // Like retire-context, deleting a CLI-state record needs no adapter: it
+    // only removes local run records and never touches native sessions.
+    const store = storeFor(context)
+    const run = await store.getRun(context.project.id, runID)
+    if (!run || run.project.canonical !== context.project.canonical) throw new CliRunNotFoundError(runID)
+    if (!isTerminalStatus(run.status)) {
+      throw new Error(
+        `run ${runID} is ${run.status}; only a completed, failed, or cancelled run can be deleted (cancel it first)`,
+      )
+    }
+    await store.deleteRun(context.project.id, runID)
+    if (context.flags.json) jsonLine(context, { deleted: true, runID })
+    else write(context, `Run ${runID} deleted.`)
+    return 0
+  }
+  const runtime = await openRuntime(context)
+  context.interrupts.attach(() => runtime.shutdown())
+  try {
+    await runtime.start()
+    const current = await currentRun(runtime, runID, true)
+    await runtime.service.deleteRun(runID, current.revision)
+    if (context.flags.json) jsonLine(context, { deleted: true, runID })
+    else write(context, `Run ${runID} deleted.`)
+    return 0
+  } finally {
+    await runtime.shutdown()
+  }
+}
+
 async function retireContext(context: Context): Promise<number> {
   const contextID = context.positionals[0] ?? context.flags.contextId
   if (contextID === undefined || contextID.length === 0) {
@@ -1121,6 +1155,7 @@ async function dispatch(context: Context): Promise<number> {
     case "runs": return listRuns(context)
     case "graph": return runGraph(context)
     case "retire-context": return retireContext(context)
+    case "delete-run": return deleteRun(context)
     case "pause":
     case "resume":
     case "cancel":

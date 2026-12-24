@@ -114,8 +114,18 @@ Omit `nodeID` when exactly one human step is waiting. A decision is stored as a 
 | `resumeRun` | Resume, with explicit confirmation for ambiguous retries |
 | `respondRun` | Answer a waiting human step with a declared outcome and feedback |
 | `cancelRun` | Cancel future execution and interrupt active work |
+| `deleteRun` | Permanently delete a finished run record with a revision precondition |
 
 Every `RunSummary` includes the client `requestID`, so `listRuns` and control responses can be correlated without a second read.
+
+`deleteRun` permanently removes a finished (`completed`, `failed`, or
+`cancelled`) run record and its run-scoped sidecars — steps, reports, reuse
+waits, the stored source, harness/context/shared-session sidecars, and its
+idempotency index entry, so the same client `requestID` may start a fresh run
+afterwards. It requires the current revision, rejects non-terminal runs
+(`invalid_state`; cancel first), and rejects runs owned by another harness or
+live controller. Native sessions and conversation history are never deleted;
+use `retireContext` to deactivate session reuse for a task context.
 
 Event: `runUpdated` with project, run, workflow, status, current node, revision, timestamp, and blocker. Events are live-only notifications; reconnecting clients must call `getRun` or `listRuns`.
 
@@ -274,6 +284,7 @@ flowgraph graph <run-id>
 flowgraph pause <run-id> --adapter-module <path>
 flowgraph resume <run-id> --adapter-module <path> [--confirm-retry]
 flowgraph cancel <run-id> --adapter-module <path>
+flowgraph delete-run <run-id> --adapter-module <path>
 flowgraph respond <run-id> --outcome <outcome> [--node <id>] [--feedback <text>] --adapter-module <path>
 flowgraph retire-context <context-id>
 ```
@@ -284,6 +295,8 @@ flowgraph retire-context <context-id>
   and exits `0`. It never claims agent compatibility it has not checked.
 - Execution and control commands without an adapter exit `3` with
   `No execution adapter configured: ... --adapter-module <path> ...`.
+  `retire-context` and `delete-run` are the exceptions: they work without an
+  adapter on CLI state (`delete-run` accepts finished runs only).
 - `run`, `resume`, and `respond` execute in the foreground. `run` prints the run
   ID immediately, then waits for completed, blocked, cancelled, or failed.
   A blocked run exits `0` and prints the next command for its blocker: `respond`

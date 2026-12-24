@@ -45,6 +45,9 @@ export const StorageKeys = {
   sessionAssociation(projectID: string, scope: string, hash: string): string {
     return `${this.sessionAssociationScopePrefix(projectID, scope)}${hash}`
   },
+  runSharedSession(projectID: string, runID: string): string {
+    return `${ROOT}/run-shared-session/${safeSegment(projectID)}/${runID}`
+  },
   retiredContextsPrefix(projectID: string): string {
     return `${ROOT}/retired-contexts/${safeSegment(projectID)}/`
   },

@@ -142,6 +142,7 @@ describe("flowgraph CLI", () => {
     expect(help.code).toBe(0)
     expect(help.out).toContain("Usage: flowgraph")
     expect(help.out).toContain("respond <run-id> --outcome <outcome>")
+    expect(help.out).toContain("delete-run <run-id>")
     const version = await run(["--version"], cwd)
     expect(version.code).toBe(0)
     expect(version.out.trim()).toBe(packageVersion)
@@ -622,6 +623,46 @@ export async function createHarnessAdapter() {
     expect(result.code).toBe(1)
     expect(result.out).toMatch(/Run run_[^\s]+ failed: native_failure — /)
   })
+
+  it("deletes a finished run record with delete-run", async () => {
+    const project = await tempProject()
+    await writeWorkflow(project, ".flowgraph", "sample")
+    const module = await adapterModule(project)
+    const started = await run(["--json", "--adapter-module", module, "run", "sample", "do it"], project)
+    expect(started.code).toBe(0)
+    const listed = JSON.parse((await run(["--json", "runs"], project)).out.trim()) as {
+      runs: Array<{ runID: string; status: string }>
+    }
+    expect(listed.runs).toHaveLength(1)
+    expect(listed.runs[0]?.status).toBe("completed")
+    const runID = listed.runs[0]!.runID
+
+    const deleted = await run(["--json", "--adapter-module", module, "delete-run", runID], project)
+    expect(deleted.code).toBe(0)
+    expect(JSON.parse(deleted.out.trim())).toEqual({ deleted: true, runID })
+    expect(JSON.parse((await run(["--json", "runs"], project)).out.trim())).toEqual({ runs: [] })
+
+    const again = await run(["--adapter-module", module, "delete-run", runID], project)
+    expect(again.code).toBe(1)
+    expect(again.err).toContain("not found")
+  }, 15_000)
+
+  it("deletes a finished CLI run without an adapter", async () => {
+    const project = await tempProject()
+    await writeWorkflow(project, ".flowgraph", "sample")
+    const module = await adapterModule(project)
+    const started = await run(["--adapter-module", module, "run", "sample", "do it"], project)
+    expect(started.code).toBe(0)
+    const listed = JSON.parse((await run(["--json", "runs"], project)).out.trim()) as {
+      runs: Array<{ runID: string }>
+    }
+    const runID = listed.runs[0]!.runID
+
+    const deleted = await run(["--json", "delete-run", runID], project)
+    expect(deleted.code).toBe(0)
+    expect(JSON.parse(deleted.out.trim())).toEqual({ deleted: true, runID })
+    expect(JSON.parse((await run(["--json", "runs"], project)).out.trim())).toEqual({ runs: [] })
+  }, 15_000)
 
   it("prints workflow diagnostics when a run fails validation", async () => {
     const project = await tempProject()

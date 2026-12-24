@@ -157,7 +157,7 @@ listing, human decisions, and one-shot permission responses:
 
 - `flowgraph_list`, `flowgraph_setup`, `flowgraph_validate`
 - `flowgraph_run`, `flowgraph_runs`, `flowgraph_status`, `flowgraph_graph`
-- `flowgraph_pause`, `flowgraph_resume`, `flowgraph_cancel`
+- `flowgraph_pause`, `flowgraph_resume`, `flowgraph_cancel`, `flowgraph_delete`
 - `flowgraph_respond` (human workflow decision through confirmed elicitation)
 - `flowgraph_permission` (explicit user confirmation; `approve-once` or `reject`
   only; managed, elevated, sandbox-bypass, and persistent approvals are never

@@ -137,6 +137,13 @@ export type ControlRunInput = {
   expectedRevision: number
 }
 
+export type DeleteRunInput = {
+  runID: string
+  expectedRevision: number
+}
+
+export type DeleteRunOutput = { deleted: true }
+
 export type ResumeRunInput = ControlRunInput & { confirmRetry?: boolean }
 
 export type RespondRunInput = ControlRunInput & {
@@ -405,6 +412,8 @@ export function createFlowgraphRpc(send: RpcSend) {
       call<RunControlOutput>("respondRun", input, options),
     cancelRun: (input: ControlRunInput, options?: RpcOptions) =>
       call<RunControlOutput>("cancelRun", input, options),
+    deleteRun: (input: DeleteRunInput, options?: RpcOptions) =>
+      call<DeleteRunOutput>("deleteRun", input, options),
   }
 }
 
@@ -587,6 +596,10 @@ export function graphControlTitle(value: { harness?: { id: string }; readOnly?: 
 
 export function readOnlyRun(run: { harness?: { id: string }; readOnly?: true }): boolean {
   return run.harness !== undefined || run.readOnly === true
+}
+
+export function isTerminalRunStatus(status: RunStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled"
 }
 
 export const readOnlyNoHostToast =

@@ -67,6 +67,7 @@ flowgraph run development "Add retry handling" --harness copilot --copilot-permi
 flowgraph resume <run-id> --harness copilot --confirm-retry
 flowgraph pause <run-id> --harness copilot
 flowgraph cancel <run-id> --harness copilot
+flowgraph delete-run <run-id> --harness copilot
 flowgraph respond <run-id> --outcome approved --harness copilot
 
 # Trusted local adapter-module path
@@ -78,7 +79,12 @@ flowgraph resume <run-id> --adapter-module ./my-adapter.mjs --confirm-retry
 flowgraph respond <run-id> --outcome approved --adapter-module ./my-adapter.mjs
 flowgraph pause <run-id> --adapter-module ./my-adapter.mjs
 flowgraph cancel <run-id> --adapter-module ./my-adapter.mjs
+flowgraph delete-run <run-id> --adapter-module ./my-adapter.mjs
 ```
+
+`delete-run` permanently removes a finished run record from CLI state; it
+rejects runs that are not `completed`, `failed`, or `cancelled`, and never
+deletes native sessions.
 
 `--context-id` is an opaque task context identity for native session reuse. It is
 never logged or prompted; omitting it keeps reuse run-local. `retire-context`

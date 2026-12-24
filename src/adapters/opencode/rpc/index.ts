@@ -4,6 +4,8 @@ import {
   CapabilitiesOutputSchema,
   ControlRunInputSchema,
   DeclaredErrorSchema,
+  DeleteRunInputSchema,
+  DeleteRunOutputSchema,
   DeleteWorkflowInputSchema,
   DeleteWorkflowOutputSchema,
   FindRunInputSchema,
@@ -145,6 +147,11 @@ export const FlowgraphRpc = Rpc.define({
     cancelRun: {
       input: ControlRunInputSchema,
       output: RunControlOutputSchema,
+      errors,
+    },
+    deleteRun: {
+      input: DeleteRunInputSchema,
+      output: DeleteRunOutputSchema,
       errors,
     },
   },

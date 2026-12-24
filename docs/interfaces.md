@@ -28,6 +28,9 @@ const started = await workflows.startRun(
     contextID: "task_7f3c9a",
     // Optional trusted task identity; omit for run-local isolated memory.
     memoryContextID: "task-42",
+    // Only for workflows with `executionMode: "single"`: the existing native
+    // session every step runs on (usually the caller's active session).
+    sessionID: "ses_active_from_the_ui",
   },
   { location },
 )
@@ -246,6 +249,7 @@ Error data contains IDs, validation diagnostics, the current revision, or redact
 - An idempotent retry with the same `requestID` returns the current run.
 - `startRun` uses `requestID` plus the workflow/objective/context hashes to detect conflicting retries. Reusing one `requestID` with a different `contextID` or `memoryContextID` returns `idempotency_conflict`. An optional trusted `memoryContextID` (1-256 bytes, no control characters) joins the hash only when present; see [`memory.md`](memory.md).
 - `contextID` is an opaque caller value (1–128 characters). It is never logged, included in prompts, or emitted in events. Omitting it limits reuse to the current run. Passing the same value for later authorized runs of the same task/project resumes compatible node/agent sessions after restart; different contexts, projects, nodes, agents, or incompatible profiles never share sessions. `retireContext` is idempotent and never deletes native sessions or history.
+- `executionMode: "single"` workflows instead bind the whole run to one existing session. `startRun` accepts an optional `sessionID` (1–128 characters) naming it — the TUI, Desktop GUI, and server `/flowgraph` command pass the session the run was started from automatically. With no `sessionID`, a `single` run resumes the shared session previously bound to its `contextID`; with neither, FlowGraph reserves a fresh session reference at admission and creates that session on the first step — so starting from a brand-new client session (no message sent yet) works directly. Only a harness that cannot reserve session references fails admission in that case. An explicit `sessionID` naming a session that does not exist on the server yet is treated the same way when no step has ever run on it (a brand-new/draft client session handed over by a slash command): a fresh native session is created and bound instead. A session that existed before and is now missing still blocks rather than being silently replaced. Passing `sessionID` for a `multi` workflow is rejected. Reusing one `requestID` with a different `sessionID` is an idempotency conflict. In `single` mode the session's agent and model are switched per turn, fork branches serialize onto the one session, human steps stay session-free, and a missing/busy/failed shared session blocks the run instead of falling back to a fresh session. `retireContext` also drops the shared-session binding for that context.
 - OpenCode registers `flowgraph_memory` beside `flowgraph_report`; its scope, author, run and step are bound server-side to the active invocation. Codex deliberately has no MCP memory tool and uses the bounded prompt index plus report capture fallback.
 - A definitive pre-admission `startRun` rejection such as a filesystem storage
   size limit returns `invalid_input` and leaves no admitted run or admission
@@ -278,7 +282,7 @@ flowgraph [--project <dir>] [--workflow-dir <dir>] [--state-dir <dir>] <command>
 flowgraph list
 flowgraph validate <workflow-id>
 flowgraph show <workflow-id>
-flowgraph run <workflow-id> "<objective>" [--context-id <id>] --adapter-module <path>
+flowgraph run <workflow-id> "<objective>" [--context-id <id>] [--session-id <id>] --adapter-module <path>
 flowgraph runs
 flowgraph graph <run-id>
 flowgraph pause <run-id> --adapter-module <path>
@@ -321,6 +325,11 @@ flowgraph retire-context <context-id>
 - CLI state is `.flowgraph/state`; add it to `.gitignore` because it holds
   objectives plus native session references. OpenCode runs are not visible to
   `runs`/`graph`.
+- `--session-id` names the existing native session for an
+  `executionMode: "single"` workflow. Without it, a `single` run resumes the
+  shared session bound to `--context-id`, or has a fresh session created for
+  it when the harness can reserve session references. It is
+  rejected for `multi` workflows and never echoed in output.
 
 The adapter module contract, trusted-code rules, and capability validation are in
 [`adapters.md`](adapters.md#standalone-cli-adapter-provider).

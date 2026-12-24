@@ -46,7 +46,7 @@ async function runsText(service: WorkflowService): Promise<string> {
 export async function runServerCommand(
   service: WorkflowService,
   rawInput?: string,
-  options?: { requestID?: string },
+  options?: { requestID?: string; sessionID?: string },
 ): Promise<string> {
   const cleaned = cleanInput(rawInput)
   const command = parseWorkflowCommand(cleaned)
@@ -75,7 +75,12 @@ export async function runServerCommand(
         }
         return `${usage()}${hint}`
       }
-      const started = await service.startRun(command.workflowID, command.objective, options?.requestID ?? randomUUID())
+      const started = await service.startRun(
+        command.workflowID,
+        command.objective,
+        options?.requestID ?? randomUUID(),
+        { ...(options?.sessionID === undefined ? {} : { sessionID: options.sessionID }) },
+      )
       return [
         `Started workflow '${command.workflowID}'.`,
         `Run ID: ${started.runID}`,

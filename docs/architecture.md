@@ -135,7 +135,8 @@ requires `recoverSession` and `submissionState`, and publishes
 - `listAgents` / `resolveAgent`
 - `createRunScope` (optional)
 - `createSession`
-- `resumeSession` (optional; requires `sessions.reuse: true`)
+- `resumeSession` (optional; requires `sessions.reuse: true`; accepts `shared: true` for caller-owned shared sessions)
+- `switchAgent` (optional; requires `sessions.agentSwitchPerTurn: true`; changes a session's agent/model from its next turn, verified before returning)
 - `submit`
 - `inspect`
 - `pendingPermissions`
@@ -332,6 +333,49 @@ memory store.
   conversation history are never deleted; task completion itself does not
   delete native conversations.
 
+### Shared session (`executionMode: single`)
+
+A workflow may declare `executionMode: single` (default `multi`) to run every
+step as a sequential turn on one caller-supplied existing session — usually
+the active UI session the run was started from — instead of one fresh session
+per node. Sharing the conversation keeps the provider's prompt-cache prefix
+(and everything the earlier steps explored) in context across steps.
+
+- The root workflow's mode decides for the whole run tree; called workflows
+  inherit it. Admission is serialized while any agent step is active, so fork
+  branches become a FIFO turn queue in declaration order and loops re-queue
+  the same way. Human steps consume no turn.
+- The binding is selected before admission (explicit `sessionID` wins, then
+  the context association, then a reserved reference for a session to be
+  created on first use) and stored in the
+  `v1/run-shared-session` sidecar plus one context- or run-scoped
+  `v1/shared-session-associations` record whose identity deliberately
+  excludes workflow, call path, node, and agent. `retireContext` removes
+  shared associations with the per-node ones.
+- Eligibility is quiescence only: the adapter's shared `resumeSession` ignores
+  agent/model/continuity identity (a never-used session is reusable), and the
+  engine then calls `switchAgent` to put the session on the node's agent and
+  model for this turn. A `created` binding whose session does not exist yet
+  is created on first use without a caller-chosen reference (the server
+  assigns a native session ID and the sidecar is repointed at it — caller-chosen
+  `ses_<hex>` IDs make the provider gateway free-limit the first turn) instead
+  of blocking, so a brand-new client session needs no preliminary message
+  (a never-seen explicit ID, e.g. a draft session handed over by a slash
+  command, is created the same way and the sidecar repointed);
+  `missing`/`incompatible` on a previously used binding blocks with an
+  explanation — `single` never silently falls back to a different fresh
+  session, because that would silently become `multi`.
+- The first turn to a session carries the full objective prompt; later turns
+  are short append-only prompts. Native usage/audit snapshots are cumulative
+  for the session, so each step baselines them before its first submission
+  and records only the delta (persisted on the active step).
+- `runSessionID` mirrors the shared session for display/navigation only:
+  scope finalization is disabled in this mode so the engine never interrupts
+  a session it does not own, and cancel/timeout interrupt only when the
+  session's latest submission is the workflow's own turn.
+- Requires `sessions.sharedActiveSession` and `sessions.agentSwitchPerTurn`;
+  validation rejects `single` workflows on harnesses without them.
+
 ## Storage and recovery
 
 `StoragePort` remains a small key/value port. The core uses project-scoped keys and keeps the `v1` layout. Native session associations add
@@ -341,7 +385,10 @@ memory store.
 conversation store and the reuse marker holds no transcript. The OpenCode
 plugin keeps its existing storage backend and keys; the CLI uses the filesystem
 port under `.flowgraph/state/`, so CLI state and OpenCode runs are intentionally
-separate.
+separate. `executionMode: single` adds two additive sidecars on the same
+pattern: `v1/run-shared-session/<projectID>/<runID>` (the run's bound session)
+and `v1/shared-session-associations/<projectID>/<scope>/<hash>` (the
+context/run binding), neither of which holds a transcript.
 
 Harness identity is stored in a separate key:
 

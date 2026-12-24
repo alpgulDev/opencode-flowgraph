@@ -738,6 +738,324 @@ nodes:
     }
   }, 180_000)
 
+  it("runs a single-mode workflow as sequential turns on the caller's active session", async () => {
+    let implementTurns = 0
+    let reviewTurns = 0
+    const textResponse = (request: ModelRequest, response: ServerResponse) => {
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+      const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+        response.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-flowgraph-test",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: request.model,
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`,
+        )
+      chunk({ role: "assistant", content: "hello" })
+      chunk({}, "stop")
+      response.end("data: [DONE]\n\n")
+    }
+    const mockProvider = createServer(async (request, response) => {
+      try {
+        const parsed = await body(request)
+        const messages = parsed.messages ?? []
+        let lastUser = -1
+        for (let index = 0; index < messages.length; index += 1) {
+          if (messages[index]?.role === "user") lastUser = index
+        }
+        const lastUserContent = messages[lastUser]?.content
+        // The caller's own turn on the shared session: plain text, no report.
+        if (typeof lastUserContent === "string" && lastUserContent.includes("hello from the user")) {
+          textResponse(parsed, response)
+          return
+        }
+        const reportTool = parsed.tools?.find((tool) => (tool.function?.name ?? tool.name) === "flowgraph_report")
+        const hasToolResult = messages.slice(lastUser + 1).some((message) => message.role === "tool")
+        const last = messages.at(-1)?.content
+        const notification = typeof last === "string" && (last.startsWith("<subagent ") || last.startsWith("<background-result"))
+        if (!reportTool || notification) {
+          respond(parsed, response, [])
+          return
+        }
+        if (parsed.model === "alpha") {
+          if (hasToolResult) {
+            respond(parsed, response, [])
+            return
+          }
+          implementTurns += 1
+          toolResponse(parsed, response, "flowgraph_report", {
+            outcome: "done", summary: `implemented ${implementTurns}`, feedback: "", evidence: [],
+          })
+          return
+        }
+        if (parsed.model === "beta") {
+          if (hasToolResult) {
+            respond(parsed, response, [])
+            return
+          }
+          reviewTurns += 1
+          toolResponse(parsed, response, "flowgraph_report", reviewTurns === 1
+            ? { outcome: "changes_requested", summary: "needs a fix", feedback: "fix the regression", evidence: [] }
+            : { outcome: "approved", summary: "approved", feedback: "", evidence: [] })
+          return
+        }
+        respond(parsed, response, [])
+      } catch (error) {
+        response.writeHead(500).end(error instanceof Error ? error.message : "mock provider error")
+      }
+    })
+    const providerPort = await listenLoopback(mockProvider)
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "flowgraph-single-integration-"))
+    const project = path.join(directory, "project")
+    const home = path.join(directory, "home")
+    await fs.mkdir(path.join(project, ".opencode", "workflows"), { recursive: true })
+    await fs.mkdir(home, { recursive: true })
+    const model = (name: string) => ({ name, capabilities: { tools: true, input: ["text"], output: ["text"] } })
+    await fs.writeFile(
+      path.join(project, "opencode.jsonc"),
+      JSON.stringify(
+        {
+          plugins: [repo],
+          model: "local/alpha",
+          providers: {
+            local: {
+              name: "Local test provider",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: `http://127.0.0.1:${providerPort}/v1`, apiKey: "test" },
+              models: { alpha: model("Alpha"), beta: model("Beta") },
+            },
+          },
+          agents: {
+            alpha: { description: "Alpha", mode: "primary", model: "local/alpha" },
+            beta: { description: "Beta", mode: "primary", model: "local/beta" },
+          },
+        },
+        null,
+        2,
+      ),
+    )
+    await fs.writeFile(
+      path.join(project, ".opencode", "workflows", "single.yaml"),
+      `version: 1
+name: single
+executionMode: single
+entry: implement
+limits: { max_steps: 8, timeout_seconds: 120, max_repeat_transitions: 4 }
+nodes:
+  implement: { agent: alpha, next: review }
+  review:
+    agent: beta
+    routes: { changes_requested: implement, approved: complete }
+`,
+    )
+
+    let server = await serve(project, home)
+    try {
+      await waitForWorkflow(server, "single")
+      const client = OpenCode.make({ baseUrl: server.baseURL, headers: { authorization: server.authorization } })
+      const userSession = await client.session.create({ agent: "alpha", title: "User session" })
+      await client.session.prompt({ sessionID: userSession.id, text: "hello from the user" })
+      await expect.poll(async () => (await client.session.get({ sessionID: userSession.id })).outcome, { timeout: 15_000 })
+        .toBe("succeeded")
+
+      const waitRun = async (runID: string) => {
+        let run: Record<string, unknown> | undefined
+        for (let attempt = 0; attempt < 240; attempt++) {
+          const response = await route(server, "getRun", { runID })
+          run = response.run as Record<string, unknown>
+          if (["completed", "failed", "blocked", "cancelled"].includes(String(run.status))) break
+          await wait(250)
+        }
+        expect(String(run?.status), `${JSON.stringify(run?.failure)}\n${server.logs()}`).toBe("completed")
+        return run!
+      }
+      const started = await route(server, "startRun", {
+        workflowID: "single",
+        objective: "single task",
+        requestID: "single-run-1",
+        contextID: "task-single-e2e",
+        sessionID: userSession.id,
+      })
+      const run = await waitRun(String(started.runID))
+      const steps = run.steps as Array<{ nodeID: string; stepID: string; sessionID: string }>
+      expect(steps.map((step) => step.nodeID)).toEqual(["implement", "review", "implement", "review"])
+      expect(steps.every((step) => step.sessionID === userSession.id)).toBe(true)
+      expect(implementTurns).toBe(2)
+      expect(reviewTurns).toBe(2)
+      // Agent/model switching happened in place on the same session.
+      const after = await client.session.get({ sessionID: userSession.id })
+      expect(after.agent).toBe("beta")
+      expect(after.model?.id).toBe("beta")
+
+      // A later run for the same context resumes the same session without
+      // being handed its ID again, even across a server restart.
+      await server.stop()
+      await wait(500)
+      server = await serve(project, home)
+      await waitForWorkflow(server, "single")
+      const second = await route(server, "startRun", {
+        workflowID: "single",
+        objective: "follow-up task",
+        requestID: "single-run-2",
+        contextID: "task-single-e2e",
+      })
+      const secondRun = await waitRun(String(second.runID))
+      const secondSteps = secondRun.steps as Array<{ sessionID: string }>
+      expect(secondSteps.length).toBeGreaterThan(0)
+      expect(secondSteps.every((step) => step.sessionID === userSession.id)).toBe(true)
+    } finally {
+      await server.stop().catch(() => undefined)
+      mockProvider.closeAllConnections()
+      await new Promise<void>((resolve) => mockProvider.close(() => resolve()))
+      await fs.rm(directory, { recursive: true, force: true })
+    }
+  }, 180_000)
+
+  it("creates the shared session on first use when a single run starts without one", async () => {
+    let implementTurns = 0
+    let reviewTurns = 0
+    const mockProvider = createServer(async (request, response) => {
+      try {
+        const parsed = await body(request)
+        const messages = parsed.messages ?? []
+        let lastUser = -1
+        for (let index = 0; index < messages.length; index += 1) {
+          if (messages[index]?.role === "user") lastUser = index
+        }
+        const reportTool = parsed.tools?.find((tool) => (tool.function?.name ?? tool.name) === "flowgraph_report")
+        const hasToolResult = messages.slice(lastUser + 1).some((message) => message.role === "tool")
+        const last = messages.at(-1)?.content
+        const notification = typeof last === "string" && (last.startsWith("<subagent ") || last.startsWith("<background-result"))
+        if (!reportTool || notification || hasToolResult) {
+          respond(parsed, response, [])
+          return
+        }
+        if (parsed.model === "alpha") {
+          implementTurns += 1
+          toolResponse(parsed, response, "flowgraph_report", {
+            outcome: "done", summary: "implemented", feedback: "", evidence: [],
+          })
+          return
+        }
+        if (parsed.model === "beta") {
+          reviewTurns += 1
+          toolResponse(parsed, response, "flowgraph_report", {
+            outcome: "approved", summary: "approved", feedback: "", evidence: [],
+          })
+          return
+        }
+        respond(parsed, response, [])
+      } catch (error) {
+        response.writeHead(500).end(error instanceof Error ? error.message : "mock provider error")
+      }
+    })
+    const providerPort = await listenLoopback(mockProvider)
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "flowgraph-single-created-integration-"))
+    const project = path.join(directory, "project")
+    const home = path.join(directory, "home")
+    await fs.mkdir(path.join(project, ".opencode", "workflows"), { recursive: true })
+    await fs.mkdir(home, { recursive: true })
+    const model = (name: string) => ({ name, capabilities: { tools: true, input: ["text"], output: ["text"] } })
+    await fs.writeFile(
+      path.join(project, "opencode.jsonc"),
+      JSON.stringify(
+        {
+          plugins: [repo],
+          model: "local/alpha",
+          providers: {
+            local: {
+              name: "Local test provider",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: `http://127.0.0.1:${providerPort}/v1`, apiKey: "test" },
+              models: { alpha: model("Alpha"), beta: model("Beta") },
+            },
+          },
+          agents: {
+            alpha: { description: "Alpha", mode: "primary", model: "local/alpha" },
+            beta: { description: "Beta", mode: "primary", model: "local/beta" },
+          },
+        },
+        null,
+        2,
+      ),
+    )
+    await fs.writeFile(
+      path.join(project, ".opencode", "workflows", "single.yaml"),
+      `version: 1
+name: single
+executionMode: single
+entry: implement
+limits: { max_steps: 4, timeout_seconds: 120 }
+nodes:
+  implement: { agent: alpha, next: review }
+  review:
+    agent: beta
+    routes: { approved: complete, changes_requested: implement, blocked: fail }
+`,
+    )
+
+    const server = await serve(project, home)
+    try {
+      await waitForWorkflow(server, "single")
+      // No session exists yet and none is handed over: FlowGraph must
+      // reserve, create, and run on a fresh shared session directly.
+      const started = await route(server, "startRun", {
+        workflowID: "single",
+        objective: "created session task",
+        requestID: "single-created-run-1",
+      })
+      let run: Record<string, unknown> | undefined
+      for (let attempt = 0; attempt < 240; attempt++) {
+        const response = await route(server, "getRun", { runID: String(started.runID) })
+        run = response.run as Record<string, unknown>
+        if (["completed", "failed", "blocked", "cancelled"].includes(String(run.status))) break
+        await wait(250)
+      }
+      expect(String(run?.status), `${JSON.stringify(run?.failure)}\n${server.logs()}`).toBe("completed")
+      const steps = run!.steps as Array<{ nodeID: string; sessionID: string }>
+      expect(steps.map((step) => step.nodeID)).toEqual(["implement", "review"])
+      const sharedSessionID = steps[0]!.sessionID
+      expect(steps.every((step) => step.sessionID === sharedSessionID)).toBe(true)
+      expect(implementTurns).toBe(1)
+      expect(reviewTurns).toBe(1)
+      const client = OpenCode.make({ baseUrl: server.baseURL, headers: { authorization: server.authorization } })
+      const created = await client.session.get({ sessionID: sharedSessionID })
+      expect(created.agent).toBe("beta")
+      expect(created.model?.id).toBe("beta")
+      expect(created.parentID).toBeUndefined()
+
+      // A slash command in a brand-new session hands over a session ID that
+      // does not exist on the server yet: the run must create and bind a
+      // native session instead of failing with "session not found".
+      const draft = await route(server, "startRun", {
+        workflowID: "single",
+        objective: "draft session task",
+        requestID: "single-created-run-2",
+        sessionID: "ses_draft9999999999999999999",
+      })
+      let draftRun: Record<string, unknown> | undefined
+      for (let attempt = 0; attempt < 240; attempt++) {
+        const response = await route(server, "getRun", { runID: String(draft.runID) })
+        draftRun = response.run as Record<string, unknown>
+        if (["completed", "failed", "blocked", "cancelled"].includes(String(draftRun.status))) break
+        await wait(250)
+      }
+      expect(String(draftRun?.status), `${JSON.stringify(draftRun?.failure)}\n${server.logs()}`).toBe("completed")
+      const draftSteps = draftRun!.steps as Array<{ sessionID: string }>
+      expect(draftSteps.length).toBeGreaterThan(0)
+      expect(draftSteps.every((step) => step.sessionID === draftSteps[0]!.sessionID)).toBe(true)
+      expect(draftSteps[0]!.sessionID).not.toBe("ses_draft9999999999999999999")
+      expect(draftRun!.runSessionID).toBe(draftSteps[0]!.sessionID)
+    } finally {
+      await server.stop().catch(() => undefined)
+      mockProvider.closeAllConnections()
+      await new Promise<void>((resolve) => mockProvider.close(() => resolve()))
+      await fs.rm(directory, { recursive: true, force: true })
+    }
+  }, 180_000)
+
   it("uses objective-based parent titles and deterministic child titles without run IDs", async () => {
     const mockProvider = createServer(async (request, response) => {
       try {

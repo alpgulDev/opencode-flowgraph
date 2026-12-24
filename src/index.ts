@@ -112,10 +112,15 @@ export default Plugin.define({
         name: "flowgraph",
         description: "List workflows, start runs, and inspect workflow runs",
         execute: async ({ sessionID, prompt, delivery }) => {
-          const text = await runServerCommand(service, prompt.text)
+          const text = await runServerCommand(service, prompt.text, { sessionID })
           // The reply is a transcript notice, not model input. Resuming would
-          // make read-only commands start an unwanted agent turn.
+          // make read-only commands start an unwanted agent turn. In a
+          // brand-new session the command may have created the run's shared
+          // session under a different ID, leaving the invoking ID unknown to
+          // the server; the notice is best-effort and must not fail a run
+          // that already started.
           await ctx.session.synthetic({ sessionID, text, description: "Flowgraph command", delivery, resume: false })
+            .catch(() => undefined)
         },
       })
     })

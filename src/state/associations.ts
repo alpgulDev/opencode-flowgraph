@@ -66,3 +66,37 @@ export function contextHash(contextID: string): string {
 export function runScope(runID: string): string {
   return `run:${runID}`
 }
+
+/**
+ * Identity of the one shared native session for `executionMode: single`.
+ * Deliberately excludes workflow, call path, node, and agent: every step in
+ * the scope is a sequential turn on the same session, and agent/model
+ * switching is the adapter's per-turn concern, not a session boundary.
+ */
+export type SharedSessionAssociationIdentity = {
+  scope: string
+  project: ProjectIdentity
+  harnessID: string
+}
+
+function sharedCanonical(identity: SharedSessionAssociationIdentity): string {
+  return JSON.stringify([
+    identity.scope,
+    identity.project.id,
+    identity.project.canonical,
+    identity.project.directory,
+    identity.harnessID,
+  ])
+}
+
+export function sharedSessionAssociationHash(identity: SharedSessionAssociationIdentity): string {
+  return sha256(sharedCanonical(identity))
+}
+
+export function sharedSessionAssociationKey(identity: SharedSessionAssociationIdentity): string {
+  return StorageKeys.sharedSessionAssociation(
+    identity.project.id,
+    identity.scope,
+    sharedSessionAssociationHash(identity),
+  )
+}

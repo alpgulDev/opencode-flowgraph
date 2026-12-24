@@ -136,6 +136,8 @@ nodes:
 
 The developer implements, the reviewer sends back findings, and you decide when the work is ready. `complete` succeeds; `fail` records an unsuccessful workflow. Outcome names stay workflow-owned; the destination determines the lifecycle result. Save the file with the same name as the workflow. [More workflow examples](https://github.com/alvarolorentedev/opencode-flowgraph/tree/main/examples).
 
+By default every step runs in its own session (`executionMode: multi`). Add `executionMode: single` to run all steps as sequential turns on the session you start the workflow from — the conversation and its provider prompt cache carry across steps, agents switch in place between turns, and fork branches run one at a time. See [Single-session execution](docs/guide.md#single-session-execution).
+
 **4. Run it**
 
 Restart OpenCode in your project and enter:

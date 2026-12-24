@@ -8,7 +8,9 @@ import {
   RunContextSchema,
   RunHarnessSchema,
   RunRecordSchema,
+  RunSharedSessionSchema,
   SessionAssociationSchema,
+  SharedSessionAssociationSchema,
   StepRecordSchema,
   ReportRecordSchema,
   type RetiredContext,
@@ -16,7 +18,9 @@ import {
   type RunContext,
   type RunHarness,
   type RunRecord,
+  type RunSharedSession,
   type SessionAssociation,
+  type SharedSessionAssociation,
   type StepRecord,
   type ReportRecord,
 } from "./types.js"
@@ -24,7 +28,10 @@ import {
   sessionAssociationHash,
   sessionAssociationIdentity,
   sessionAssociationKey,
+  sharedSessionAssociationHash,
+  sharedSessionAssociationKey,
   type SessionAssociationIdentity,
+  type SharedSessionAssociationIdentity,
 } from "./associations.js"
 // Session associations are derived from their identity tuple; reads verify that
 // the stored record still hashes to the requested key.
@@ -145,6 +152,49 @@ export class WorkflowStore {
     return parsed
   }
 
+  async getRunSharedSession(projectID: string, runID: string): Promise<RunSharedSession | undefined> {
+    return this.readSchema(StorageKeys.runSharedSession(projectID, runID), RunSharedSessionSchema)
+  }
+
+  async putRunSharedSession(projectID: string, runID: string, value: RunSharedSession): Promise<RunSharedSession> {
+    const parsed = RunSharedSessionSchema.parse(value)
+    await this.storage.set(StorageKeys.runSharedSession(projectID, runID), jsonClone(parsed))
+    return parsed
+  }
+
+  async removeRunSharedSession(projectID: string, runID: string): Promise<void> {
+    await this.storage.remove(StorageKeys.runSharedSession(projectID, runID))
+  }
+
+  async getSharedSessionAssociation(
+    identity: SharedSessionAssociationIdentity,
+  ): Promise<SharedSessionAssociation | undefined> {
+    const key = sharedSessionAssociationKey(identity)
+    const record = await this.readSchema(key, SharedSessionAssociationSchema)
+    if (record === undefined) return undefined
+    const recordIdentity: SharedSessionAssociationIdentity = {
+      scope: record.scope,
+      project: record.project,
+      harnessID: record.harnessID,
+    }
+    if (sharedSessionAssociationKey(recordIdentity) !== key ||
+        sharedSessionAssociationHash(recordIdentity) !== sharedSessionAssociationHash(identity)) {
+      throw new StateCorruptionError(key, `stored shared session association at ${key} does not match its key`)
+    }
+    return record
+  }
+
+  async putSharedSessionAssociation(record: SharedSessionAssociation): Promise<SharedSessionAssociation> {
+    const parsed = SharedSessionAssociationSchema.parse(record)
+    const key = sharedSessionAssociationKey({
+      scope: parsed.scope,
+      project: parsed.project,
+      harnessID: parsed.harnessID,
+    })
+    await this.storage.set(key, jsonClone(parsed))
+    return parsed
+  }
+
   async isContextRetired(projectID: string, contextHash: string): Promise<boolean> {
     return (await this.readSchema(StorageKeys.retiredContext(projectID, contextHash), RetiredContextSchema)) !== undefined
   }
@@ -153,14 +203,19 @@ export class WorkflowStore {
   async retireContext(projectID: string, contextHash: string, retiredAt: number): Promise<RetiredContext> {
     return this.mutex.run(`retired-context:${projectID}:${contextHash}`, async () => {
       const scope = `context:${contextHash}`
-      const prefix = StorageKeys.sessionAssociationScopePrefix(projectID, scope)
       const keys: string[] = []
-      let after: string | undefined
-      for (;;) {
-        const page = await this.storage.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 500 })
-        for (const entry of page.entries) keys.push(entry.key)
-        if (page.next === undefined || page.entries.length === 0) break
-        after = page.next
+      const prefixes = [
+        StorageKeys.sessionAssociationScopePrefix(projectID, scope),
+        StorageKeys.sharedSessionAssociationScopePrefix(projectID, scope),
+      ]
+      for (const prefix of prefixes) {
+        let after: string | undefined
+        for (;;) {
+          const page = await this.storage.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 500 })
+          for (const entry of page.entries) keys.push(entry.key)
+          if (page.next === undefined || page.entries.length === 0) break
+          after = page.next
+        }
       }
       for (const key of keys) await this.storage.remove(key)
       const tombstone: RetiredContext = { schemaVersion: 1, retiredAt }

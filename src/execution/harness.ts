@@ -79,6 +79,10 @@ export const HarnessCapabilitiesSchema = z
         adoptLegacyRuns: z.boolean(),
         /** Can safely continue a quiescent native session on a later invocation. Default false. */
         reuse: z.boolean().optional(),
+        /** Can run a workflow's steps as sequential turns on one caller-supplied existing session (`executionMode: single`). */
+        sharedActiveSession: z.boolean().optional(),
+        /** Can change a session's agent (and model) between turns without recreating it. Requires sharedActiveSession. */
+        agentSwitchPerTurn: z.boolean().optional(),
       })
       .strict(),
 
@@ -151,7 +155,23 @@ export interface HarnessAdapter {
     agentRef: string
     metadata: Record<string, string>
     parent?: SessionRef
+    /**
+     * Shared-session mode (`executionMode: single`): the session is a
+     * caller-supplied existing session, so agent/model/continuity identity
+     * is not part of compatibility; only quiescence matters. Agent changes
+     * are handled separately by `switchAgent`.
+     */
+    shared?: boolean
   }): Promise<SessionReuseState>
+
+  /**
+   * Change the agent (and, when the agent carries a model, the model) a
+   * session uses from its next turn on. Only called in `single` mode before
+   * a step whose agent differs from the session's current agent. Must throw
+   * when the switch cannot be confirmed; the engine then blocks the step
+   * instead of running it under the wrong agent.
+   */
+  switchAgent?(input: { session: SessionRef; agentRef: string }): Promise<void>
 
   listAgents(): Promise<AgentDescriptor[]>
   /** Re-resolve at admission time; return selectable=false with a reason if unusable. */
@@ -198,8 +218,14 @@ export interface HarnessAdapter {
   /** Never return "none" if absence cannot be proven. */
   pendingPermissions(session: SessionRef): Promise<PendingPermissions>
 
-  /** True means the interrupt was accepted. Inspect to confirm termination. */
-  cancel(session: SessionRef): Promise<boolean>
+  /**
+   * True means the interrupt was accepted. Inspect to confirm termination.
+   * When `submission` is given, adapters must only interrupt if that exact
+   * native submission is still the session's latest turn; interrupting a
+   * turn the caller did not start (e.g. the user's own turn in a shared
+   * session) must return false instead.
+   */
+  cancel(session: SessionRef, submission?: SubmissionRef): Promise<boolean>
 
   /** Optional text that tells the agent how to return a structured result. */
   completionInstruction?(input: { nodeID: string; allowedOutcomes: string[] }): string

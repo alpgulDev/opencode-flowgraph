@@ -227,6 +227,17 @@ export const ActiveStepSchema = z
     retryAuthorized: z.literal(true).optional(),
     permissionWaitMs: z.number().int().nonnegative().optional(),
     resultAttempts: z.number().int().nonnegative().default(0),
+    /**
+     * Shared-session (`executionMode: single`) accounting baseline captured
+     * before the first submission of this step. Native usage/audit snapshots
+     * are cumulative for the whole session, so the step records only the
+     * delta after this point.
+     */
+    usageBaseline: UsageEstimateSchema.optional(),
+    auditBaseline: z.object({
+      toolCalls: z.number().int().nonnegative(),
+      mutatingToolCalls: z.number().int().nonnegative(),
+    }).strict().optional(),
   })
   .strict()
 export type ActiveStep = z.infer<typeof ActiveStepSchema>
@@ -486,6 +497,45 @@ export const ReuseWaitSchema = z
   })
   .strict()
 export type ReuseWait = z.infer<typeof ReuseWaitSchema>
+
+/**
+ * Sidecar binding a `single`-mode run to the one shared native session every
+ * step runs on. Kept out of RunRecord so the persisted run layout is unchanged.
+ * `explicit` sessions were supplied by the caller at start (the user's active
+ * session); `context` sessions were resumed from the context association;
+ * `created` sessions did not exist yet when the run was admitted (a brand-new
+ * client session) and are created with the reserved reference on first use.
+ */
+export const RunSharedSessionSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    sessionRef: z.string().min(1).max(128),
+    source: z.enum(["explicit", "context", "created"]),
+    at: z.number().int().nonnegative(),
+  })
+  .strict()
+export type RunSharedSession = z.infer<typeof RunSharedSessionSchema>
+
+/**
+ * The context-scoped (or run-scoped) binding to a shared session. Unlike
+ * SessionAssociation it carries no node/agent/call-path identity: in
+ * `single` mode every step of the scope shares one native session.
+ */
+export const SharedSessionAssociationSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    scope: z.string().min(1).max(160),
+    project: ProjectIdentitySchema,
+    harnessID: z.string().min(1).max(64),
+    sessionRef: z.string().min(1).max(128),
+    lastRunID: z.string().min(1).max(64).optional(),
+    lastStepID: z.string().min(1).max(64).optional(),
+    lastPromptMessageID: z.string().min(1).max(128).optional(),
+    createdAt: z.number().int().nonnegative(),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict()
+export type SharedSessionAssociation = z.infer<typeof SharedSessionAssociationSchema>
 
 export const RunSummarySchema = z
   .object({

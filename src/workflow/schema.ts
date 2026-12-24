@@ -119,11 +119,21 @@ const CallNodeSchema = z
 
 export const NodeSchema = z.union([AgentNodeSchema, HumanNodeSchema, ForkNodeSchema, CallNodeSchema])
 
+/**
+ * `multi` is the historical behavior: every step runs in its own native
+ * session. `single` runs every step as a sequential turn on one shared
+ * native session so provider prompt cache and conversation context carry
+ * across steps. The root workflow decides; called workflows inherit it.
+ */
+export const ExecutionModeSchema = z.enum(["single", "multi"])
+export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
+
 export const WorkflowSchema = z
   .object({
     version: z.literal(WORKFLOW_SCHEMA_VERSION),
     name: WorkflowIdSchema,
     description: z.string().max(500).optional(),
+    executionMode: ExecutionModeSchema.default("multi"),
     entry: NodeIdSchema,
     limits: LimitsSchema,
     nodes: z

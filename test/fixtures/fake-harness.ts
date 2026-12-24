@@ -11,7 +11,7 @@ import type { AgentDescriptor } from "../../src/workflow/validator.js"
 import type { NodeResult } from "../../src/workflow/schema.js"
 import type { PermissionSummary, ToolAudit, TurnAccounting, UsageEstimate } from "../../src/state/types.js"
 import type { BackgroundWorkObservation } from "../../src/execution/harness.js"
-import { zeroUsage } from "../../src/execution/results.js"
+import { mergeAudit, mergeUsage, zeroUsage } from "../../src/execution/results.js"
 
 export type Behavior = {
   report?: NodeResult
@@ -64,6 +64,10 @@ export type FakeHarnessOptions = {
   reserveRefs?: boolean
   /** Opt in to native session-change hints; off by default to exercise polling fallback. */
   notifications?: boolean
+  /** Declare `executionMode: single` support (shared session + agent switching). */
+  sharedSession?: boolean
+  /** Accumulate usage/audit per session instead of reporting the last turn only. */
+  cumulativeAccounting?: boolean
 }
 
 type SessionState = {
@@ -83,6 +87,8 @@ type SessionState = {
   cancelBackgroundWork?: BackgroundWorkObservation
   inspectUnavailable?: boolean
   metadata?: Record<string, string>
+  cumulativeUsage?: UsageEstimate
+  cumulativeAudit?: ToolAudit
 }
 
 export class FakeHarness implements HarnessAdapter {
@@ -102,6 +108,8 @@ export class FakeHarness implements HarnessAdapter {
 
   readonly capabilities: HarnessCapabilities
   readonly prompts: PromptLog[] = []
+  readonly switches: Array<{ sessionID: string; agentRef: string }> = []
+  createSessionCalls = 0
   readonly inspectCalls: SessionRef[] = []
   readonly permissionCalls: SessionRef[] = []
   readonly sessions = new Map<string, SessionState>()
@@ -124,6 +132,9 @@ export class FakeHarness implements HarnessAdapter {
         runScope: options.runScope ?? true,
         adoptLegacyRuns: options.adoptLegacyRuns ?? true,
         reuse: options.reuse ?? true,
+        ...(options.sharedSession === true
+          ? { sharedActiveSession: true, agentSwitchPerTurn: true }
+          : {}),
       },
       results: {
         mechanism: options.resultsMechanism ?? "native_tool",
@@ -185,6 +196,41 @@ export class FakeHarness implements HarnessAdapter {
     return { ref: id }
   }
 
+  /**
+   * Seeds a pre-existing caller-owned session (the user's active session in
+   * `single` mode). With `idle: true` it looks like a completed user turn;
+   * without it, like a freshly opened session.
+   */
+  seedSession(id: string, init: {
+    agent?: string
+    outcome?: "succeeded" | "failed" | "interrupted"
+    idle?: boolean
+    usage?: UsageEstimate
+    audit?: ToolAudit
+    continuityKey?: string
+  } = {}): string {
+    const agent = init.agent ?? "developer"
+    const descriptor = this.agents.find((candidate) => candidate.id === agent)
+    const idleAt = init.idle === true ? this.tick() : undefined
+    this.sessions.set(id, {
+      id,
+      agent,
+      model: descriptor?.model ?? { providerID: "test", id: "model" },
+      created: this.tick(),
+      updated: this.now,
+      messages: idleAt === undefined ? [] : [
+        { id: `msg_seed_user_${id}`, type: "user", time: { created: idleAt - 1 } },
+        { id: `msg_seed_idle_${id}`, type: "idle", time: { created: idleAt }, outcome: init.outcome ?? "succeeded" },
+      ],
+      ...(init.outcome === undefined ? {} : { outcome: init.outcome }),
+      ...(idleAt === undefined ? {} : { idle: idleAt }),
+      ...(init.continuityKey === undefined ? {} : { metadata: { continuityKey: init.continuityKey } }),
+      ...(init.usage === undefined ? {} : { cumulativeUsage: init.usage }),
+      ...(init.audit === undefined ? {} : { cumulativeAudit: init.audit }),
+    })
+    return id
+  }
+
   async createSession(input: {
     agentRef: string
     title?: string
@@ -192,6 +238,7 @@ export class FakeHarness implements HarnessAdapter {
     ref?: string
     parent?: string
   }) {
+    this.createSessionCalls += 1
     const id = input.ref ?? `sess_node_${++this.counter}`
     const agent = this.agents.find((candidate) => candidate.id === input.agentRef)
     const model = agent?.model ?? { providerID: "test", id: "model" }
@@ -218,10 +265,18 @@ export class FakeHarness implements HarnessAdapter {
     agentRef: string
     metadata: Record<string, string>
     parent?: string
+    shared?: boolean
   }): Promise<"reusable" | "missing" | "incompatible" | "active" | "unknown"> {
     const session = this.sessions.get(input.ref)
     if (!session) return "missing"
     if (this.options.inspectFails === true || session.inspectUnavailable === true) return "unknown"
+    if (input.shared === true) {
+      if ((this.permissions.get(input.ref) ?? []).length > 0) return "active"
+      if (session.idle === undefined) return session.messages.length === 0 ? "reusable" : "active"
+      if (session.outcome === "succeeded") return "reusable"
+      if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
+      return "unknown"
+    }
     if (session.agent !== input.agentRef) return "incompatible"
     const agent = this.agents.find((candidate) => candidate.id === input.agentRef)
     if (!agent) return "incompatible"
@@ -233,6 +288,19 @@ export class FakeHarness implements HarnessAdapter {
     if (session.outcome === "succeeded") return "reusable"
     if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
     return "unknown"
+  }
+
+  async switchAgent(input: { session: string; agentRef: string }): Promise<void> {
+    const session = this.sessions.get(input.session)
+    if (!session) throw new Error("session not found")
+    if (session.idle === undefined && session.messages.some((message) => message.type === "user")) {
+      throw new Error("cannot switch the agent of a session with a running turn")
+    }
+    const agent = this.agents.find((candidate) => candidate.id === input.agentRef)
+    if (!agent) throw new Error(`agent "${input.agentRef}" is unavailable`)
+    this.switches.push({ sessionID: input.session, agentRef: input.agentRef })
+    session.agent = input.agentRef
+    session.model = agent.model ?? { providerID: "test", id: "model" }
   }
 
   async submit(input: {
@@ -302,6 +370,14 @@ export class FakeHarness implements HarnessAdapter {
       }
     }
 
+    if (this.options.cumulativeAccounting === true) {
+      const turnUsage = this.options.usage ?? behavior.usage ?? { ...zeroUsage(), costUSD: 0.01, input: 10, output: 5 }
+      session.cumulativeUsage = mergeUsage(session.cumulativeUsage ?? zeroUsage(), turnUsage)
+      session.cumulativeAudit = mergeAudit(
+        session.cumulativeAudit ?? { toolCalls: [], mutatingToolCalls: 0 },
+        behavior.audit ?? { toolCalls: [], mutatingToolCalls: 0 },
+      )
+    }
     session.outcome = behavior.unknownTerminal ? undefined : outcome
     session.idle = this.tick()
     session.updated = this.now
@@ -342,8 +418,12 @@ export class FakeHarness implements HarnessAdapter {
       state,
       ...(session.submission === undefined ? {} : { submission: session.submission }),
       ...(session.idle === undefined ? {} : { finishedAt: session.idle }),
-      usage: this.options.usage ?? session.behavior?.usage ?? { ...zeroUsage(), costUSD: 0.01, input: 10, output: 5 },
-      audit: session.behavior?.audit ?? { toolCalls: [], mutatingToolCalls: 0 },
+      usage: this.options.cumulativeAccounting === true
+        ? session.cumulativeUsage ?? zeroUsage()
+        : this.options.usage ?? session.behavior?.usage ?? { ...zeroUsage(), costUSD: 0.01, input: 10, output: 5 },
+      audit: this.options.cumulativeAccounting === true
+        ? session.cumulativeAudit ?? { toolCalls: [], mutatingToolCalls: 0 }
+        : session.behavior?.audit ?? { toolCalls: [], mutatingToolCalls: 0 },
       ...(session.behavior?.turnAccounting === undefined ? {} : { turnAccounting: session.behavior.turnAccounting }),
       ...(session.behavior?.interruption === undefined ? {} : { interruption: session.behavior.interruption }),
       ...((session.cancelBackgroundWork ?? session.behavior?.backgroundWork) === undefined
@@ -359,10 +439,11 @@ export class FakeHarness implements HarnessAdapter {
     return items.length === 0 ? { state: "none" } : { state: "pending", items }
   }
 
-  async cancel(sessionID: SessionRef): Promise<boolean> {
+  async cancel(sessionID: SessionRef, submission?: string): Promise<boolean> {
     this.cancelled.push(sessionID)
     const session = this.sessions.get(sessionID)
     if (!session || session.idle !== undefined || this.options.cancelFails === true) return false
+    if (submission !== undefined && session.submission !== submission) return false
     const keepsRunning = session.behavior?.cancelAcceptedWithoutStopping ?? (this.options.cancelAcceptedWithoutStopping === true)
     if (keepsRunning) {
       session.inspectUnavailable = this.options.inspectFailsAfterCancel === true

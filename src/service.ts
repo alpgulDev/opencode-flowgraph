@@ -11,7 +11,7 @@ import { buildRunGraph } from "./execution/run-graph.js"
 import { buildGraph, type Diagnostic, type WorkflowGraph } from "./workflow/graph.js"
 import { WorkflowStore, RevisionConflictError, StateCorruptionError } from "./state/store.js"
 import { StorageKeys } from "./state/keys.js"
-import { contextHash } from "./state/associations.js"
+import { contextHash, contextScope } from "./state/associations.js"
 import { RunOwnershipError } from "./state/concurrency.js"
 import { KeyedMutex } from "./util/mutex.js"
 import { activeSteps, blockersOf, definitionOf, executionBudget, executionElapsed, initialize, projectCheckpoint, reviewGateID } from "./execution/checkpoint.js"
@@ -145,7 +145,11 @@ export class WorkflowService {
     context: Awaited<ReturnType<WorkflowService["validationContext"]>>,
     bytes: number,
   ): Promise<WorkflowValidation & { dependencies: NonNullable<RunRecord["workflowDependencies"]> }> {
-    const options = { resultsSupported: this.harness.capabilities.results.mechanism !== "none" }
+    const options = {
+      resultsSupported: this.harness.capabilities.results.mechanism !== "none",
+      sharedSessionSupported: this.harness.capabilities.sessions.sharedActiveSession === true &&
+        this.harness.capabilities.sessions.agentSwitchPerTurn === true,
+    }
     return validateWorkflowTreeWith(
       this.repo,
       workflow,
@@ -236,10 +240,14 @@ export class WorkflowService {
     workflowID: string,
     objective: string,
     requestID: string,
-    options: { contextID?: string; memoryContextID?: string } = {},
+    options: { contextID?: string; memoryContextID?: string; sessionID?: string } = {},
   ): Promise<RunSummary> {
     if (requestID.length === 0 || requestID.length > 128) {
       throw new InvalidStateError("requestID must be between 1 and 128 characters")
+    }
+    const sessionID = options.sessionID
+    if (sessionID !== undefined && (sessionID.length === 0 || sessionID.length > 128)) {
+      throw new InvalidStateError("sessionID must be between 1 and 128 characters")
     }
     const contextID = options.contextID
     if (contextID !== undefined && (contextID.length === 0 || contextID.length > 128)) {
@@ -260,6 +268,7 @@ export class WorkflowService {
         objective,
         ...(contextID === undefined ? [] : ["context", contextID]),
         ...(memoryContextID === undefined ? [] : ["memoryContext", memoryContextID]),
+        ...(sessionID === undefined ? [] : ["session", sessionID]),
       ].join("\u0000"),
     )
     const idemHash = sha256(requestID)
@@ -282,6 +291,7 @@ export class WorkflowService {
     const prior = await findExisting()
     if (prior) {
       await this.ensureRunContext(prior, contextID)
+      await this.ensureRunSharedSession(prior, sessionID, contextID)
       await this.startExisting(prior)
       return summaryOf(prior)
     }
@@ -291,6 +301,16 @@ export class WorkflowService {
     const definition = workflow.workflow
     const validation = await this.validate(definition, await this.validationContext(), workflow.size)
     if (!validation.valid) throw new InvalidWorkflowError("workflow validation failed", validation.errors)
+
+    // Resolve the shared session before admission so a `single` run is
+    // never admitted without its binding. sessionID is only meaningful
+    // for `single` workflows; anything else is a caller bug worth naming.
+    let sharedSession: { sessionRef: string; source: "explicit" | "context" | "created" } | undefined
+    if (definition.executionMode === "single") {
+      sharedSession = await this.resolveSharedSession(sessionID, contextID)
+    } else if (sessionID !== undefined) {
+      throw new InvalidStateError('sessionID is only valid for workflows with executionMode "single"')
+    }
 
     const { run: created, existing } = await admission.run(projectID, async () => {
       const all = await this.store.listRuns(projectID)
@@ -319,7 +339,10 @@ export class WorkflowService {
         updatedAt: now,
         startedAt: now,
         deadlineAt: now + definition.limits.timeout_seconds * 1_000,
-        runSessionID: null,
+        // In `single` mode this mirrors the shared session for display and
+        // navigation only; the durable binding is the run-shared-session
+        // sidecar, and scope finalization never touches it.
+        runSessionID: sharedSession?.sessionRef ?? null,
         currentNode: null,
         nextNode: definition.entry,
         stepCount: 0,
@@ -349,12 +372,18 @@ export class WorkflowService {
       try {
         await this.store.putSource(projectID, runID, workflow.source)
         await this.store.putRunHarness(projectID, runID, harness)
+        if (sharedSession !== undefined) {
+          await this.store.putRunSharedSession(projectID, runID, {
+            schemaVersion: 1, sessionRef: sharedSession.sessionRef, source: sharedSession.source, at: now,
+          })
+        }
         created = await this.store.createRun(RunRecordSchema.parse(run))
       } catch (error) {
         // Nothing was admitted before the run record is durable; remove any
         // pre-admission artifacts so the request can be retried cleanly.
         await Promise.allSettled([
           this.store.removeRunHarness(projectID, runID),
+          this.store.removeRunSharedSession(projectID, runID),
           this.store.removeSource(projectID, runID),
         ])
         throw error
@@ -371,9 +400,60 @@ export class WorkflowService {
 
     if (existing) {
       await this.ensureRunContext(created, contextID)
+      await this.ensureRunSharedSession(created, sessionID, contextID)
       await this.startExisting(created)
     } else await this.runner.start(projectID, created.runID)
     return summaryOf(created)
+  }
+
+  /**
+   * Picks the shared session for a `single` run. An explicit sessionID (the
+   * caller's active session) always wins; otherwise the context association
+   * from an earlier run of the same task is resumed; otherwise a fresh
+   * session reference is reserved now and created on first use, so starting
+   * from a brand-new client session (no message sent yet) works directly
+   * instead of forcing the caller to post a message first.
+   */
+  private async resolveSharedSession(
+    sessionID: string | undefined,
+    contextID: string | undefined,
+  ): Promise<{ sessionRef: string; source: "explicit" | "context" | "created" }> {
+    if (sessionID !== undefined) return { sessionRef: sessionID, source: "explicit" }
+    if (contextID !== undefined) {
+      const hash = contextHash(contextID)
+      if (await this.store.isContextRetired(this.project.id, hash)) {
+        throw new InvalidStateError(
+          'executionMode "single" cannot resume the retired context\'s shared session; provide sessionID to adopt a session explicitly',
+        )
+      }
+      const association = await this.store.getSharedSessionAssociation({
+        scope: contextScope(contextID),
+        project: this.project,
+        harnessID: this.harness.capabilities.id,
+      })
+      if (association !== undefined) return { sessionRef: association.sessionRef, source: "context" }
+    }
+    const reserved = this.harness.reserveSessionRef?.()
+    if (reserved !== undefined) return { sessionRef: reserved, source: "created" }
+    throw new InvalidStateError(
+      'executionMode "single" requires a sessionID, a contextID with an existing shared session, or a harness that can reserve a new session reference',
+    )
+  }
+
+  /** Repairs a shared-session binding lost between admission writes. */
+  private async ensureRunSharedSession(
+    run: RunRecord,
+    sessionID: string | undefined,
+    contextID: string | undefined,
+  ): Promise<void> {
+    if ((run.workflowSnapshot.executionMode ?? "multi") !== "single") return
+    if (await this.store.getRunSharedSession(run.project.id, run.runID) !== undefined) return
+    const effectiveContextID = contextID ??
+      (await this.store.getRunContext(run.project.id, run.runID))?.contextID
+    const resolved = await this.resolveSharedSession(sessionID, effectiveContextID)
+    await this.store.putRunSharedSession(run.project.id, run.runID, {
+      schemaVersion: 1, sessionRef: resolved.sessionRef, source: resolved.source, at: this.now(),
+    })
   }
 
   /** Repairs a run admitted just before a crash between the run write and its context sidecar. */

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { HARD_LIMITS, NodeIdSchema, OutcomeSchema, WorkflowIdSchema, WorkflowSchema } from "./workflow/schema.js"
+import { ExecutionModeSchema, HARD_LIMITS, NodeIdSchema, OutcomeSchema, WorkflowIdSchema, WorkflowSchema } from "./workflow/schema.js"
 import type { WorkflowDefinition } from "./workflow/schema.js"
 import type { WorkflowGraph } from "./workflow/graph.js"
 import type { AgentResolution } from "./workflow/validator.js"
@@ -44,6 +44,7 @@ export const WorkflowSummarySchema = z
     id: WorkflowIdSchema,
     name: z.string().max(64).optional(),
     description: z.string().max(500).optional(),
+    executionMode: ExecutionModeSchema.optional(),
     valid: z.boolean(),
     errors: z.array(DiagnosticSchema),
     warnings: z.array(z.string().max(1_000)),
@@ -192,6 +193,11 @@ export const StartRunInputSchema = z
     /** Opaque caller-supplied task context identity; never logged or prompted. */
     contextID: z.string().min(1).max(128).optional(),
     memoryContextID: MemoryContextIDSchema.optional(),
+    /**
+     * Existing native session to run a `executionMode: "single"` workflow on,
+     * usually the caller's active session. Rejected for `multi` workflows.
+     */
+    sessionID: z.string().min(1).max(128).optional(),
   })
   .strict()
 export const RetireContextInputSchema = z.object({ contextID: z.string().min(1).max(128) }).strict()

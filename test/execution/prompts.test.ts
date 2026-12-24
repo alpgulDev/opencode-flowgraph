@@ -95,6 +95,25 @@ describe("node prompts", () => {
     expect(prompt).toContain("summary 4")
   })
 
+  it("omits objective and handover repeats on later shared-session turns", () => {
+    const later = buildNodePrompt(promptInput({ sharedSession: true, sharedSessionFirstTurn: false }))
+    expect(later).toContain("continuing a workflow in this same conversation")
+    expect(later).not.toContain("implement the feature")
+    expect(later).not.toContain("changed files")
+    expect(later).not.toContain("Previous node sessions")
+    expect(later).not.toContain("sess_dev")
+    expect(later).toContain("changes_requested")
+    expect(later).toContain("flowgraph_report")
+    expect(later).toContain("The orchestrator, not you, decides the next node")
+
+    const first = buildNodePrompt(promptInput({
+      nodeID: "developer", stepIndex: 1, previous: [], previousSessions: [],
+      sharedSession: true, sharedSessionFirstTurn: true,
+    }))
+    expect(first).toContain("<objective>\nimplement the feature")
+    expect(first).toContain("sequential turn in this same conversation")
+  })
+
   it("builds a bounded correction prompt", () => {
     const workflow = parseWorkflowSource(source, { workflowID: "sample" }).workflow!
     const graph = buildGraph(workflow)

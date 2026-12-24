@@ -6,6 +6,8 @@ type Calls = {
   creates?: Record<string, unknown>[]
   prompt?: Record<string, unknown>
   interrupt?: Record<string, unknown>
+  switchAgent?: Record<string, unknown>
+  switchModel?: Record<string, unknown>
 }
 
 function context(options: {
@@ -18,9 +20,17 @@ function context(options: {
   calls?: Calls
   options?: Record<string, unknown>
   locationDirectory?: string
+  switchable?: boolean
   subscribe?: (options?: { types?: readonly string[]; signal?: AbortSignal }) => AsyncIterable<unknown>
 } = {}): OpenCodePluginContext {
   const calls = options.calls ?? {}
+  const sessionState: Record<string, unknown> = options.session ?? {
+    id: "sess_1",
+    time: { created: 1, updated: 2, idle: 3 },
+    outcome: "succeeded",
+    cost: 0.5,
+    tokens: { input: 10, output: 20, reasoning: 5, cache: { read: 1, write: 2 } },
+  }
   return {
     app: { version: options.version ?? "2.2.5" },
     location: {
@@ -60,14 +70,20 @@ function context(options: {
         calls.interrupt = input
         return { interrupted: true }
       },
-      get: async () => options.session ?? {
-        id: "sess_1",
-        time: { created: 1, updated: 2, idle: 3 },
-        outcome: "succeeded",
-        cost: 0.5,
-        tokens: { input: 10, output: 20, reasoning: 5, cache: { read: 1, write: 2 } },
-      },
+      get: async () => sessionState,
       context: async () => options.messages ?? [],
+      ...(options.switchable === true
+        ? {
+            switchAgent: async (input: Record<string, unknown>) => {
+              calls.switchAgent = input
+              sessionState.agent = input.agent
+            },
+            switchModel: async (input: Record<string, unknown>) => {
+              calls.switchModel = input
+              sessionState.model = input.model
+            },
+          }
+        : {}),
     },
     permission: {
       list: async () => options.permissions ?? [],
@@ -112,9 +128,20 @@ function eventFeed() {
 }
 
 describe("OpenCodeAdapter", () => {
-  it("reserves native session references on supported OpenCode releases", () => {
-    expect(new OpenCodeAdapter(context({ version: "2.6.6" })).reserveSessionRef()).toMatch(/^ses_[0-9a-f]{32}$/u)
-    expect(new OpenCodeAdapter(context({ version: "2.3.2" })).reserveSessionRef()).toMatch(/^ses_[0-9a-f]{32}$/u)
+  it("reserves native-format session references on supported OpenCode releases", () => {
+    const adapter = new OpenCodeAdapter(context({ version: "2.6.6" }))
+    const before = Date.now()
+    const ref = adapter.reserveSessionRef()
+    const after = Date.now()
+    expect(ref).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/u)
+    // The first 12 hex chars encode (timestampMs << 12 | counter): reserved
+    // IDs must look native, or the provider gateway free-limits their first
+    // turn (verified against 2.6.6 with otherwise identical requests).
+    const decoded = Number(BigInt(`0x${ref!.slice(4, 16)}`) >> 12n)
+    expect(Math.abs(decoded - (before % 2 ** 36))).toBeLessThanOrEqual(Math.max(1, after - before))
+    expect(adapter.reserveSessionRef()).not.toBe(ref)
+    expect(new OpenCodeAdapter(context({ version: "2.3.2" })).reserveSessionRef())
+      .toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/u)
     expect(new OpenCodeAdapter(context({ version: "2.2.5" })).reserveSessionRef()).toBeUndefined()
   })
 
@@ -410,6 +437,119 @@ describe("OpenCodeAdapter", () => {
     } as unknown as OpenCodePluginContext)
     expect(await failingPermissions.resumeSession!(input)).toBe("unknown")
     expect(calls.prompt).toBeUndefined()
+  })
+
+  it("switches agent and model on an idle shared session and verifies both", async () => {
+    const calls: Calls = {}
+    const adapter = new OpenCodeAdapter(context({
+      calls,
+      switchable: true,
+      session: {
+        id: "sess_user",
+        agent: "primary",
+        model: { providerID: "test", id: "other" },
+        location: { directory: "/project" },
+        time: { created: 1, updated: 2, idle: 3 },
+        outcome: "succeeded",
+      },
+    }))
+    expect(adapter.capabilities.sessions.sharedActiveSession).toBe(true)
+    expect(adapter.capabilities.sessions.agentSwitchPerTurn).toBe(true)
+    await adapter.switchAgent!({ session: "sess_user", agentRef: "modeled" })
+    expect(calls.switchAgent).toEqual({ sessionID: "sess_user", agent: "modeled" })
+    expect(calls.switchModel).toEqual({
+      sessionID: "sess_user",
+      model: { providerID: "test", id: "model" },
+    })
+
+    // Already on the target agent/model: no further native switches.
+    calls.switchAgent = undefined
+    calls.switchModel = undefined
+    await adapter.switchAgent!({ session: "sess_user", agentRef: "modeled" })
+    expect(calls.switchAgent).toBeUndefined()
+    expect(calls.switchModel).toBeUndefined()
+  })
+
+  it("rejects agent switching when the host API or the turn state forbids it", async () => {
+    const unswitchable = new OpenCodeAdapter(context({
+      session: {
+        id: "sess_user",
+        agent: "primary",
+        model: { providerID: "test", id: "model" },
+        location: { directory: "/project" },
+        time: { created: 1, updated: 2, idle: 3 },
+        outcome: "succeeded",
+      },
+    }))
+    expect(unswitchable.capabilities.sessions.agentSwitchPerTurn).toBe(false)
+    await expect(unswitchable.switchAgent!({ session: "sess_user", agentRef: "modeled" }))
+      .rejects.toThrow(/does not support switching agents/)
+
+    const busy = new OpenCodeAdapter(context({
+      switchable: true,
+      session: {
+        id: "sess_user",
+        agent: "primary",
+        model: { providerID: "test", id: "model" },
+        location: { directory: "/project" },
+        time: { created: 1, updated: 4, busy: 4, idle: 3 },
+        outcome: "succeeded",
+      },
+    }))
+    await expect(busy.switchAgent!({ session: "sess_user", agentRef: "modeled" }))
+      .rejects.toThrow(/running turn/)
+  })
+
+  it("treats shared resume as quiescence-only, including never-used sessions", async () => {
+    const adapterFor = (session: Record<string, unknown>, permissions: unknown[] = []) => new OpenCodeAdapter(context({
+      defaultModel: { providerID: "test", id: "model" },
+      session,
+      permissions,
+    }))
+    const fresh = { id: "sess_new", location: { directory: "/project" } }
+    expect(await adapterFor(fresh).resumeSession!({
+      ref: "sess_new", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("reusable")
+
+    const used = {
+      id: "sess_user",
+      agent: "primary",
+      model: { providerID: "other", id: "elsewhere" },
+      location: { directory: "/project" },
+      metadata: { continuityKey: "someone-elses" },
+      time: { created: 1, updated: 2, idle: 3 },
+      outcome: "succeeded",
+    }
+    expect(await adapterFor(used).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("reusable")
+    expect(await adapterFor({ ...used, outcome: "failed" }).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("incompatible")
+    expect(await adapterFor({ ...used, time: { created: 1, updated: 4, busy: 4, idle: 3 } }).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("active")
+    expect(await adapterFor(used, [{ id: "perm_1" }]).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("active")
+    expect(await adapterFor({ ...used, location: { directory: "/other" } }).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("incompatible")
+  })
+
+  it("interrupts a shared session only for the caller's exact latest submission", async () => {
+    const calls: Calls = {}
+    const adapter = new OpenCodeAdapter(context({
+      calls,
+      messages: [
+        { id: "msg_mine", type: "user", time: { created: 1 } },
+        { id: "msg_latest", type: "user", time: { created: 2 } },
+      ],
+    }))
+    expect(await adapter.cancel("sess_1", "msg_mine")).toBe(false)
+    expect(calls.interrupt).toBeUndefined()
+    expect(await adapter.cancel("sess_1", "msg_latest")).toBe(true)
+    expect(calls.interrupt).toEqual({ sessionID: "sess_1", resume: false })
   })
 
   it("fails closed instead of submitting an overlapping turn and reports the current submission", async () => {

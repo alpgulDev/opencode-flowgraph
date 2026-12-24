@@ -102,6 +102,7 @@ export type WorkflowSummary = {
   id: string
   name?: string
   description?: string
+  executionMode?: "single" | "multi"
   valid: boolean
   errors: Array<{ message?: string }>
   warnings: string[]
@@ -129,6 +130,7 @@ export type StartRunInput = {
   requestID: string
   contextID?: string
   memoryContextID?: string
+  sessionID?: string
 }
 
 export type ControlRunInput = {

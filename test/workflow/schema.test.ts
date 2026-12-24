@@ -37,6 +37,40 @@ describe("workflow schema and loader", () => {
     expect(result.workflow?.limits.max_steps).toBe(12)
   })
 
+  it("defaults executionMode to multi and accepts single", () => {
+    const parsed = parseWorkflowSource(valid, { workflowID: "development" })
+    expect(parsed.errors).toEqual([])
+    expect(parsed.workflow?.executionMode).toBe("multi")
+
+    const single = parseWorkflowSource(valid.replace("entry: developer", "executionMode: single\nentry: developer"), { workflowID: "development" })
+    expect(single.errors).toEqual([])
+    expect(single.workflow?.executionMode).toBe("single")
+
+    const invalid = parseWorkflowSource(valid.replace("entry: developer", "executionMode: sequential\nentry: developer"), { workflowID: "development" })
+    expect(invalid.workflow).toBeUndefined()
+  })
+
+  it("warns that single serializes fork branches and can require harness support", () => {
+    const source = `version: 1
+name: development
+executionMode: single
+entry: dispatch
+limits: { max_steps: 6 }
+nodes:
+  dispatch: { fork: [developer, reviewer], join: merge }
+  developer: { agent: developer, next: merge }
+  reviewer: { agent: reviewer, next: merge }
+  merge: { agent: developer, next: complete }
+`
+    const parsed = parseWorkflowSource(source, { workflowID: "development" }).workflow!
+    const supported = validateWorkflow(parsed, agents, { sharedSessionSupported: true })
+    expect(supported.errors).toEqual([])
+    expect(supported.warnings.some((warning) => warning.includes("serializes fork branches"))).toBe(true)
+    const unsupported = validateWorkflow(parsed, agents, { sharedSessionSupported: false })
+    expect(unsupported.valid).toBe(false)
+    expect(unsupported.errors.some((error) => error.code === "execution_mode_unsupported")).toBe(true)
+  })
+
   it("rejects terminal pause in new authored workflows", () => {
     const legacy = valid.replace("blocked: fail", "blocked: pause")
     const result = parseWorkflowSource(legacy, { workflowID: "development" })

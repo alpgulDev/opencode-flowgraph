@@ -232,6 +232,7 @@ export function createFlowgraphMcpServer<C extends McpHostContext>(host: McpHost
       case "flowgraph_run": {
         const contextID = typeof args.contextID === "string" && args.contextID.length > 0 ? args.contextID : undefined
         const memoryContextID = typeof args.memoryContextID === "string" ? args.memoryContextID : undefined
+        const sessionID = typeof args.sessionID === "string" && args.sessionID.length > 0 ? args.sessionID : undefined
         return text(await api.startRun(
           String(args.workflowID),
           String(args.objective),
@@ -239,6 +240,7 @@ export function createFlowgraphMcpServer<C extends McpHostContext>(host: McpHost
           {
             ...(contextID === undefined ? {} : { contextID }),
             ...(memoryContextID === undefined ? {} : { memoryContextID }),
+            ...(sessionID === undefined ? {} : { sessionID }),
           },
         ))
       }
@@ -426,6 +428,7 @@ export function createFlowgraphMcpServer<C extends McpHostContext>(host: McpHost
       requestID: z.string().describe("A unique value for this start request."),
       contextID: z.string().optional().describe("Opaque stable task context identity for authorized session reuse across runs."),
       memoryContextID: z.string().optional().describe("Optional opaque task context identity shared by authorized runs for this task."),
+      sessionID: z.string().optional().describe("Existing native session for executionMode \"single\" workflows; only valid for those workflows."),
     }),
   }, toolHandler("flowgraph_run"))
   if (host.extras) {

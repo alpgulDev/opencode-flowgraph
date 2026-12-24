@@ -159,12 +159,25 @@ export function resolveAgents(
  */
 export function validateWorkflowStructure(
   workflow: WorkflowDefinition,
-  options: { resultsSupported?: boolean } = {},
+  options: { resultsSupported?: boolean; sharedSessionSupported?: boolean } = {},
 ): WorkflowValidation {
   const graph = buildGraph(workflow)
   const graphResult = validateGraph(workflow, graph)
   const errors = [...graphResult.errors]
   const warnings = [...graphResult.warnings, ...graph.warnings]
+
+  if (workflow.executionMode === "single") {
+    if (options.sharedSessionSupported === false) {
+      errors.push({
+        path: "executionMode",
+        message: 'executionMode "single" requires a harness that can run steps on one shared existing session',
+        code: "execution_mode_unsupported",
+      })
+    }
+    if (Object.values(workflow.nodes).some((node) => "fork" in node)) {
+      warnings.push('executionMode "single" serializes fork branches into sequential turns on the shared session')
+    }
+  }
 
   if (options.resultsSupported === false) {
     for (const [nodeID, node] of Object.entries(workflow.nodes)) {
@@ -190,7 +203,7 @@ export function validateWorkflowStructure(
 export function validateWorkflow(
   workflow: WorkflowDefinition,
   agents: readonly AgentDescriptor[],
-  options: { hasDefaultModel?: boolean; resultsSupported?: boolean } = {},
+  options: { hasDefaultModel?: boolean; resultsSupported?: boolean; sharedSessionSupported?: boolean } = {},
 ): WorkflowValidation {
   const structural = validateWorkflowStructure(workflow, options)
   const agentResult = resolveAgents(workflow, agents, options)

@@ -510,8 +510,24 @@ export default plugin.defineWindow((ctx) => {
       ...(directory ? { directory } : {}),
     }
     try {
+      // `single` workflows run on the session they were started from; the
+      // user chooses that session (with its history, or a fresh one). A
+      // routed draft session may not exist on the server yet; only pass
+      // sessions the server actually knows and let the engine create the
+      // shared session otherwise.
+      let sessionID: string | undefined
+      try {
+        const listed = await rpc.listWorkflows(options)
+        if (listed.workflows.find((workflow) => workflow.id === workflowID)?.executionMode === "single" &&
+            findSessionOn(session.id, serverId || undefined) !== null) {
+          sessionID = session.id
+        }
+      } catch { /* startRun surfaces the authoritative error for single */ }
       const run = await rpc.startRun(
-        { workflowID, objective, requestID: requestID() },
+        {
+          workflowID, objective, requestID: requestID(),
+          ...(sessionID === undefined ? {} : { sessionID }),
+        },
         options,
       )
       toast(`Started ${workflowID} (${run.runID})`, "success")

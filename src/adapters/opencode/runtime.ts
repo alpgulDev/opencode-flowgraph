@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { realpathSync } from "node:fs"
 import type { AgentDescriptor } from "../../workflow/validator.js"
 import type {
@@ -95,6 +95,12 @@ export type OpenCodeConnection = {
     prompt(input: OpenCodePromptInput): Promise<unknown>
     interrupt(input: { sessionID: string; resume?: boolean }): Promise<{ interrupted: boolean }>
     context(input: { sessionID: string }): Promise<readonly unknown[]>
+    /** Present on OpenCode >= 2.6.6 plugin contexts; absent on older hosts. */
+    switchAgent?(input: { sessionID: string; agent: string }): Promise<void>
+    switchModel?(input: {
+      sessionID: string
+      model: { providerID: string; id: string; variant?: string }
+    }): Promise<void>
   }
   readonly permission: {
     list(input: { sessionID: string }): Promise<readonly OpenCodePermissionRequest[]>
@@ -270,10 +276,14 @@ function descriptor(
   }
 }
 
+const RESERVED_ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
 export class OpenCodeAdapter implements HarnessAdapter {
   readonly capabilities: HarnessCapabilities
   private readonly options: Readonly<Record<string, unknown>>
   private readonly workspaceOverride?: string
+  private reservedTimestamp = 0
+  private reservedCounter = 0
 
   constructor(
     private readonly ctx: OpenCodeConnection,
@@ -287,7 +297,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       displayName: "OpenCode",
       version: ctx.app.version,
       agents: { discovery: "native" },
-      sessions: { runScope: true, adoptLegacyRuns: !direct, reuse: true },
+      sessions: {
+        runScope: true,
+        adoptLegacyRuns: !direct,
+        reuse: true,
+        sharedActiveSession: true,
+        agentSwitchPerTurn: typeof ctx.session.switchAgent === "function",
+      },
       results: direct
         ? { mechanism: "none", corrections: false }
         : { mechanism: "native_tool", corrections: true },
@@ -336,7 +352,22 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   reserveSessionRef(): SessionRef | undefined {
     if (!/^v?2\.(?:3\.2|4\.4|6\.6)$/u.test(this.ctx.app.version)) return
-    return `ses_${randomUUID().replaceAll("-", "")}`
+    // Native OpenCode session IDs are sortable: 12 hex chars encoding
+    // (timestampMs << 12 | counter) followed by 14 base62 chars. A plain
+    // UUID-hex ID is accepted by session creation but the provider gateway
+    // rejects its first turn with a free-usage-limit error (verified against
+    // 2.6.6: identical requests succeed with a native-format ID and fail
+    // with a hex ID), so reserved refs use the native format.
+    const now = Date.now()
+    if (now !== this.reservedTimestamp) {
+      this.reservedTimestamp = now
+      this.reservedCounter = 0
+    }
+    const current = BigInt(now) * 0x1000n + BigInt(++this.reservedCounter)
+    const time = Array.from({ length: 6 }, (_, index) =>
+      Number((current >> BigInt(40 - 8 * index)) & 0xffn).toString(16).padStart(2, "0")).join("")
+    const suffix = Array.from(randomBytes(14), (byte) => RESERVED_ID_CHARS[byte % 62]).join("")
+    return `ses_${time}${suffix}`
   }
 
   private async coordinatorModel(): Promise<ModelRef | undefined> {
@@ -467,6 +498,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     agentRef: string
     metadata: Record<string, string>
     parent?: SessionRef
+    shared?: boolean
   }): Promise<SessionReuseState> {
     let session: OpenCodeSessionInfo
     try {
@@ -479,6 +511,26 @@ export class OpenCodeAdapter implements HarnessAdapter {
         (workspace !== undefined &&
           (session.location?.directory === undefined || !sameDirectory(session.location.directory, workspace)))) {
       return "incompatible"
+    }
+    if (input.shared === true) {
+      // Shared-session reuse: the session belongs to the caller, so its
+      // agent/model/metadata are not compatibility criteria; agent changes
+      // happen per turn via switchAgent. Only quiescence matters, and a
+      // never-used session (no busy/idle/outcome) is quiescent by definition.
+      let permissions: readonly unknown[]
+      try {
+        permissions = await this.ctx.permission.list({ sessionID: input.ref })
+      } catch {
+        return "unknown"
+      }
+      if (permissions.length > 0) return "active"
+      const idle = session.time?.idle === undefined ? undefined : epoch(session.time.idle)
+      const busy = session.time?.busy === undefined ? undefined : epoch(session.time.busy)
+      if (busy !== undefined && (idle === undefined || busy > idle)) return "active"
+      if (idle === undefined) return busy === undefined && session.outcome === undefined ? "reusable" : "active"
+      if (session.outcome === "succeeded") return "reusable"
+      if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
+      return "unknown"
     }
     const agent = await this.resolveAgent(input.agentRef).catch(() => undefined)
     if (!agent || agent.selectable === false || session.agent !== input.agentRef) return "incompatible"
@@ -508,6 +560,62 @@ export class OpenCodeAdapter implements HarnessAdapter {
     if (session.outcome === "succeeded") return "reusable"
     if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
     return "unknown"
+  }
+
+  async switchAgent(input: { session: SessionRef; agentRef: string }): Promise<void> {
+    const agent = await this.resolveAgent(input.agentRef)
+    if (!agent) throw new Error(`agent "${input.agentRef}" is unavailable`)
+    if (agent.selectable === false) {
+      throw new Error(agent.reason?.message ?? `agent "${input.agentRef}" is not selectable`)
+    }
+    let session = await this.ctx.session.get({ sessionID: input.session })
+    const idle = session.time?.idle === undefined ? undefined : epoch(session.time.idle)
+    const busy = session.time?.busy === undefined ? undefined : epoch(session.time.busy)
+    if (busy !== undefined && (idle === undefined || busy > idle)) {
+      throw new Error("cannot switch the agent of a session with a running turn")
+    }
+    if (session.agent !== input.agentRef) {
+      if (typeof this.ctx.session.switchAgent !== "function") {
+        throw new Error("OpenCode session API does not support switching agents")
+      }
+      await this.ctx.session.switchAgent({ sessionID: input.session, agent: input.agentRef })
+      session = await this.ctx.session.get({ sessionID: input.session })
+      if (session.agent !== input.agentRef) {
+        throw new Error(`agent switch to "${input.agentRef}" could not be confirmed`)
+      }
+    }
+    const desiredModel: ModelRef | undefined = agent.model ?? (await this.getDefaultModel().catch(() => undefined))
+    const actualModel = session.model === undefined
+      ? undefined
+      : {
+          providerID: session.model.providerID,
+          id: session.model.id,
+          ...(session.model.variant === undefined ? {} : { variant: session.model.variant }),
+        }
+    if (desiredModel !== undefined && !sameModel(desiredModel, actualModel)) {
+      if (typeof this.ctx.session.switchModel !== "function") {
+        throw new Error("OpenCode session API does not support switching models")
+      }
+      await this.ctx.session.switchModel({
+        sessionID: input.session,
+        model: {
+          providerID: desiredModel.providerID,
+          id: desiredModel.id,
+          ...(desiredModel.variant === undefined ? {} : { variant: desiredModel.variant }),
+        },
+      })
+      const verified = await this.ctx.session.get({ sessionID: input.session })
+      const verifiedModel = verified.model === undefined
+        ? undefined
+        : {
+            providerID: verified.model.providerID,
+            id: verified.model.id,
+            ...(verified.model.variant === undefined ? {} : { variant: verified.model.variant }),
+          }
+      if (!sameModel(desiredModel, verifiedModel)) {
+        throw new Error(`model switch for agent "${input.agentRef}" could not be confirmed`)
+      }
+    }
   }
 
   async submit(input: {
@@ -616,7 +724,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async cancel(sessionID: SessionRef): Promise<boolean> {
+  async cancel(sessionID: SessionRef, submission?: string): Promise<boolean> {
+    if (submission !== undefined) {
+      // Shared sessions may be the user's own: only interrupt when their
+      // exact workflow turn is still the session's latest submission.
+      const messages = await this.ctx.session.context({ sessionID }).catch(() => undefined)
+      if (messages === undefined) return false
+      if (latestSubmission(messages as SessionMessage[]) !== submission) return false
+    }
     const result = await this.ctx.session.interrupt({ sessionID, resume: false })
     return result.interrupted
   }

@@ -61,7 +61,7 @@ export function createRpcHandlers(service: WorkflowService, capabilities: Capabi
     },
 
     startRun: async (
-      input: { workflowID: string; objective: string; requestID: string; contextID?: string; memoryContextID?: string },
+      input: { workflowID: string; objective: string; requestID: string; contextID?: string; memoryContextID?: string; sessionID?: string },
       context: ErrorContext,
     ) => {
       try {
@@ -72,6 +72,7 @@ export function createRpcHandlers(service: WorkflowService, capabilities: Capabi
           {
             ...(input.contextID === undefined ? {} : { contextID: input.contextID }),
             ...(input.memoryContextID === undefined ? {} : { memoryContextID: input.memoryContextID }),
+            ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
           },
         )
         return { runID: run.runID, status: run.status, revision: run.revision }

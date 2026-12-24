@@ -1,5 +1,5 @@
 import { HARD_LIMITS } from "./schema.js"
-import type { WorkflowDefinition } from "./schema.js"
+import type { ExecutionMode, WorkflowDefinition } from "./schema.js"
 import { WorkflowFileError, type WorkflowRepository } from "./loader.js"
 import { validateWorkflowStructure, type WorkflowValidation } from "./validator.js"
 import type { Diagnostic } from "./graph.js"
@@ -10,6 +10,7 @@ export type WorkflowSummary = {
   id: string
   name?: string
   description?: string
+  executionMode?: ExecutionMode
   valid: boolean
   errors: Diagnostic[]
   warnings: string[]
@@ -101,6 +102,7 @@ export async function listWorkflowSummaries(
       workflows.push({
         id,
         name: file.workflow.name,
+        executionMode: file.workflow.executionMode,
         ...(file.workflow.description === undefined ? {} : { description: file.workflow.description }),
         valid: validation.valid,
         errors: [...file.errors, ...validation.errors],

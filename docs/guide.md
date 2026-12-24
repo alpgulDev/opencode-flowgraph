@@ -72,6 +72,7 @@ nodes:
 
 - `version` must be `1`.
 - `name` and every node ID are lowercase slugs.
+- `executionMode` is optional: `multi` (the default) runs each step in its own native session; `single` runs every step as a sequential turn on one shared session. See [Single-session execution](#single-session-execution).
 - `entry` must be a node ID.
 - An agent node defines exactly one of `next` or `routes`. A human node always defines `routes`.
 - `next` is unconditional.
@@ -123,6 +124,29 @@ nodes:
 - Answer it with `respondRun` (TUI: `u` or `p`; Desktop: **Respond**) using one declared outcome plus optional summary and feedback. The decision is recorded as a completed step with `agentID: "human"` and counts toward `max_steps`.
 - The decision's summary and feedback are handed to the next node exactly like an agent result.
 - A waiting human step survives restart. `resumeRun` does not answer it.
+
+### Single-session execution
+
+```yaml
+version: 1
+name: development
+executionMode: single
+entry: developer
+# ...
+```
+
+With `executionMode: single`, FlowGraph does not create a session per step. Instead it binds the run to one existing native session — normally the session the workflow was started from — and submits each step as the next sequential turn on it, like a queue: code runs, its result is reported, then review runs, and a `changes_requested` route queues the code step again. The session's agent (and model, when the node's agent defines one) is switched in place between turns, so different nodes can still use different agents.
+
+- Starting surfaces pass their current session automatically when it already exists on the server (`/flowgraph` in TUI, Desktop, and the server command); a brand-new draft session is left for FlowGraph to create (see below). RPC and CLI callers pass `sessionID` explicitly (CLI: `--session-id`); it is rejected for `multi` workflows.
+- When `startRun` also carries a `contextID`, later runs of the same task resume the same shared session without being handed its ID again. `retireContext` ends that binding.
+- Which session is used is the caller's choice: start from a session whose history should be part of the work, or open a new session first for a clean start.
+- Fork branches run one at a time in declaration order (the shared session is a single-file queue), and every branch sees the earlier branches' turns in its context. Human steps still wait without prompting anyone.
+- Starting from a brand-new OpenCode session works directly: a session that has no message yet does not exist on the server, so FlowGraph creates the shared session on the first step instead of asking you to write a message first — including when a slash command hands over that not-yet-created session's ID. (Harnesses that cannot reserve a session reference are the one exception.)
+- There is no fresh-session fallback for an existing binding: if the shared session is missing, busy, or in a failed state, the run blocks with an explanation instead of silently continuing elsewhere. Cancel and timeout interrupt only while the session's latest turn is the workflow's own submission.
+- Per-step usage and audit are recorded as deltas of the session's cumulative counters, so steps never double-count each other's history.
+- Expect the saving to come from provider prompt caching of the shared conversation prefix and from not repeating exploration in a fresh session each step. The first turn after an agent/model switch pays for the changed prefix again, so workflows that strictly alternate agents on every step benefit least.
+
+The root workflow's `executionMode` decides for the whole run; called workflows inherit it. Only harnesses advertising shared-session support accept `single` (OpenCode does; the validation error names the requirement otherwise).
 
 ### Limits
 

@@ -1026,8 +1026,25 @@ export default Plugin.define({
     const start = async (workflowID: string, objective: string) => {
       const directory = startDirectory()
       try {
+        // `single` workflows run on the session they were started from; the
+        // user chooses that session (with its history, or a fresh one). A
+        // brand-new draft session does not exist on the server yet, so it is
+        // not passed: the engine reserves and creates the shared session.
+        const workflows = await rpc().listWorkflows(undefined, { location: { directory } })
+        const executionMode = workflows.workflows.find((workflow) => workflow.id === workflowID)?.executionMode
+        const current = currentSessionID()
+        let knownSession = false
+        try {
+          knownSession = current !== undefined && context.data.session.get(current) !== undefined
+        } catch {
+          knownSession = false
+        }
+        const sessionID = executionMode === "single" && knownSession ? current : undefined
         const run = await rpc().startRun(
-          { workflowID, objective, requestID: requestID() },
+          {
+            workflowID, objective, requestID: requestID(),
+            ...(sessionID === undefined ? {} : { sessionID }),
+          },
           { location: { directory } },
         )
         toast(`Started ${workflowID} (${run.runID})`, "success")

@@ -119,6 +119,49 @@ export function mergeAudit(base: ToolAudit, extra: ToolAudit): ToolAudit {
   }
 }
 
+/**
+ * Per-step usage for a shared session (`executionMode: single`), whose native
+ * snapshots are cumulative for the whole session. Returns only the delta
+ * after the baseline captured before the step's first submission. Without a
+ * baseline the honest value is incomplete zero, never a repeated cumulative.
+ */
+export function usageSince(
+  baseline: UsageEstimate | undefined,
+  current: UsageEstimate | undefined,
+): UsageEstimate | undefined {
+  if (current === undefined) return undefined
+  if (baseline === undefined) return incompleteUsage()
+  const complete = mergedCompleteness([baseline.complete, current.complete])
+  return {
+    ...zeroUsage(),
+    input: Math.max(0, current.input - baseline.input),
+    output: Math.max(0, current.output - baseline.output),
+    reasoning: Math.max(0, current.reasoning - baseline.reasoning),
+    cacheRead: Math.max(0, current.cacheRead - baseline.cacheRead),
+    cacheWrite: Math.max(0, current.cacheWrite - baseline.cacheWrite),
+    costUSD: Math.max(0, current.costUSD - baseline.costUSD),
+    ...(complete === undefined ? {} : { complete }),
+  }
+}
+
+/** Audit counterpart of `usageSince`: only tool calls after the baseline. */
+export function auditSince(
+  baseline: { toolCalls: number; mutatingToolCalls: number } | undefined,
+  current: ToolAudit | undefined,
+): ToolAudit | undefined {
+  if (current === undefined) return undefined
+  if (baseline === undefined) return { toolCalls: [], mutatingToolCalls: 0 }
+  const toolCalls = current.toolCalls.slice(baseline.toolCalls)
+  return {
+    toolCalls,
+    mutatingToolCalls: Math.max(
+      0,
+      current.mutatingToolCalls - baseline.mutatingToolCalls,
+      toolCalls.filter((call) => call.mutating).length,
+    ),
+  }
+}
+
 export function usageFromTurnAccounting(turns: TurnAccounting[]): UsageEstimate {
   return turns.reduce((usage, turn) => mergeUsage(usage, turn.usage), zeroUsage())
 }

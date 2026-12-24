@@ -67,6 +67,7 @@ Options:
   --copilot-permission-policy <policy>  Copilot permissions: deny (default) or workspace
   --adapter-module <path>      Trusted local module exporting createHarnessAdapter
   --context-id <id>            Opaque task context identity for native session reuse
+  --session-id <id>            Existing native session for executionMode "single" workflows
   --json                       Machine-readable output
   --confirm-retry              Resume an ambiguous node after confirming it stopped
   --node <id>                  Human step to answer when several are waiting
@@ -124,6 +125,7 @@ type Flags = {
   copilotPermissionPolicy?: string
   adapterModule?: string
   contextId?: string
+  sessionId?: string
   outcome?: string
   node?: string
   feedback?: string
@@ -167,6 +169,7 @@ const CLI_OPTIONS = {
   "copilot-permission-policy": { type: "string" },
   "adapter-module": { type: "string" },
   "context-id": { type: "string" },
+  "session-id": { type: "string" },
   outcome: { type: "string" },
   node: { type: "string" },
   feedback: { type: "string" },
@@ -230,6 +233,7 @@ export function parseArgs(argv: string[]): Parsed {
       : { copilotPermissionPolicy: values["copilot-permission-policy"] }),
     ...(values["adapter-module"] === undefined ? {} : { adapterModule: values["adapter-module"] }),
     ...(values["context-id"] === undefined ? {} : { contextId: values["context-id"] }),
+    ...(values["session-id"] === undefined ? {} : { sessionId: values["session-id"] }),
     ...(values.outcome === undefined ? {} : { outcome: values.outcome }),
     ...(values.node === undefined ? {} : { node: values.node }),
     ...(values.feedback === undefined ? {} : { feedback: values.feedback }),
@@ -1025,6 +1029,7 @@ async function startRun(context: Context): Promise<number> {
       {
         ...(context.flags.contextId === undefined ? {} : { contextID: context.flags.contextId }),
         ...(context.flags.memoryContextID === undefined ? {} : { memoryContextID: context.flags.memoryContextID }),
+        ...(context.flags.sessionId === undefined ? {} : { sessionID: context.flags.sessionId }),
       },
     )
     if (context.flags.json) {

@@ -368,6 +368,9 @@ describe("executionMode single admission (service)", () => {
     })
     await service.saveWorkflow("sample", oneSource, null)
     const started = await service.startRun("sample", "objective", "req-created")
+    // The reserved ref does not exist on the server yet, so admission must not
+    // publish it as an openable runSessionID.
+    expect(started.runSessionID).toBeNull()
     const sidecar = await store.getRunSharedSession(project.id, started.runID)
     expect(sidecar?.source).toBe("created")
     expect(sidecar?.sessionRef).toMatch(/^sess_node_reserved_/)
@@ -382,6 +385,39 @@ describe("executionMode single admission (service)", () => {
     expect(native.createSessionCalls).toBe(1)
     expect(native.prompts).toHaveLength(1)
     expect(native.prompts[0]!.sessionID).toBe(settledSidecar!.sessionRef)
+  })
+
+  it("does not publish a draft sessionID that does not exist on the server yet, but runs on the created session", async () => {
+    const { service, store, project, native } = await setupService({ sharedSession: true })
+    await service.saveWorkflow("sample", oneSource, null)
+    // A brand-new client session handed over by a slash command: the ID is
+    // known only to the client. Admission keeps the binding (sidecar) but
+    // must not advertise it as an openable runSessionID, or clients navigate
+    // to a phantom session and surface a spurious "Session not found" toast
+    // while the runner creates the real session on first use.
+    const started = await service.startRun("sample", "objective", "req-draft", {
+      sessionID: "ses_draft_not_yet_created",
+    })
+    expect(started.runSessionID).toBeNull()
+    const done = await waitForRun(store, project.id, started.runID, (run) => run.status === "completed")
+    expect(done.status).toBe("completed")
+    expect(done.runSessionID).not.toBe("ses_draft_not_yet_created")
+    expect(native.prompts).toHaveLength(1)
+    expect(native.prompts[0]!.sessionID).toBe(done.runSessionID)
+    const sidecar = await store.getRunSharedSession(project.id, started.runID)
+    expect(sidecar).toMatchObject({ source: "created", sessionRef: done.runSessionID })
+  })
+
+  it("publishes an existing explicit sessionID at admission", async () => {
+    const { service, store, project, native } = await setupService({ sharedSession: true })
+    await service.saveWorkflow("sample", oneSource, null)
+    native.seedSession("ses_existing", { idle: true, outcome: "succeeded" })
+    const started = await service.startRun("sample", "objective", "req-existing", { sessionID: "ses_existing" })
+    expect(started.runSessionID).toBe("ses_existing")
+    const done = await waitForRun(store, project.id, started.runID, (run) => run.status === "completed")
+    expect(done.runSessionID).toBe("ses_existing")
+    expect(native.createSessionCalls).toBe(0)
+    expect(native.prompts[0]!.sessionID).toBe("ses_existing")
   })
 
   it("rejects sessionID for multi workflows and single on harnesses without shared-session support", async () => {

@@ -305,9 +305,10 @@ export class WorkflowService {
     // Resolve the shared session before admission so a `single` run is
     // never admitted without its binding. sessionID is only meaningful
     // for `single` workflows; anything else is a caller bug worth naming.
-    let sharedSession: { sessionRef: string; source: "explicit" | "context" | "created" } | undefined
+    let sharedSession:
+      { sessionRef: string; source: "explicit" | "context" | "created"; existsOnServer: boolean } | undefined
     if (definition.executionMode === "single") {
-      sharedSession = await this.resolveSharedSession(sessionID, contextID)
+      sharedSession = await this.resolveSharedSession(sessionID, contextID, definition)
     } else if (sessionID !== undefined) {
       throw new InvalidStateError('sessionID is only valid for workflows with executionMode "single"')
     }
@@ -341,8 +342,13 @@ export class WorkflowService {
         deadlineAt: now + definition.limits.timeout_seconds * 1_000,
         // In `single` mode this mirrors the shared session for display and
         // navigation only; the durable binding is the run-shared-session
-        // sidecar, and scope finalization never touches it.
-        runSessionID: sharedSession?.sessionRef ?? null,
+        // sidecar, and scope finalization never touches it. A ref that does
+        // not exist on the server yet (a brand-new/draft client session, or a
+        // reserved reference) is not published here: clients treat a non-null
+        // runSessionID as openable and would navigate to a phantom session
+        // (host "Session not found" toast) while the runner creates the real
+        // session on first use and repoints this field then.
+        runSessionID: sharedSession?.existsOnServer ? sharedSession.sessionRef : null,
         currentNode: null,
         nextNode: definition.entry,
         stepCount: 0,
@@ -417,8 +423,15 @@ export class WorkflowService {
   private async resolveSharedSession(
     sessionID: string | undefined,
     contextID: string | undefined,
-  ): Promise<{ sessionRef: string; source: "explicit" | "context" | "created" }> {
-    if (sessionID !== undefined) return { sessionRef: sessionID, source: "explicit" }
+    workflow: WorkflowDefinition,
+  ): Promise<{ sessionRef: string; source: "explicit" | "context" | "created"; existsOnServer: boolean }> {
+    if (sessionID !== undefined) {
+      return {
+        sessionRef: sessionID,
+        source: "explicit",
+        existsOnServer: await this.sharedSessionExistsOnServer(sessionID, workflow),
+      }
+    }
     if (contextID !== undefined) {
       const hash = contextHash(contextID)
       if (await this.store.isContextRetired(this.project.id, hash)) {
@@ -431,13 +444,45 @@ export class WorkflowService {
         project: this.project,
         harnessID: this.harness.capabilities.id,
       })
-      if (association !== undefined) return { sessionRef: association.sessionRef, source: "context" }
+      if (association !== undefined) {
+        return { sessionRef: association.sessionRef, source: "context", existsOnServer: true }
+      }
     }
     const reserved = this.harness.reserveSessionRef?.()
-    if (reserved !== undefined) return { sessionRef: reserved, source: "created" }
+    if (reserved !== undefined) return { sessionRef: reserved, source: "created", existsOnServer: false }
     throw new InvalidStateError(
       'executionMode "single" requires a sessionID, a contextID with an existing shared session, or a harness that can reserve a new session reference',
     )
+  }
+
+  /**
+   * Whether an explicit shared-session ref already exists on the server. A
+   * brand-new/draft client session has a client-side ID but no server session
+   * yet; the runner creates the real session on first use instead. Only a
+   * definite "missing" verdict from the harness probe counts as absent —
+   * harnesses without the probe, and probe errors, keep the historical
+   * publish-immediately behavior.
+   */
+  private async sharedSessionExistsOnServer(sessionRef: string, workflow: WorkflowDefinition): Promise<boolean> {
+    const resumeSession = this.harness.resumeSession
+    if (typeof resumeSession !== "function") return true
+    let agentRef = ""
+    const entry = workflow.nodes[workflow.entry]
+    if (entry && "agent" in entry) agentRef = entry.agent
+    else {
+      for (const node of Object.values(workflow.nodes)) {
+        if ("agent" in node) {
+          agentRef = node.agent
+          break
+        }
+      }
+    }
+    try {
+      const state = await resumeSession.call(this.harness, { ref: sessionRef, agentRef, metadata: {}, shared: true })
+      return state !== "missing"
+    } catch {
+      return true
+    }
   }
 
   /** Repairs a shared-session binding lost between admission writes. */
@@ -450,7 +495,7 @@ export class WorkflowService {
     if (await this.store.getRunSharedSession(run.project.id, run.runID) !== undefined) return
     const effectiveContextID = contextID ??
       (await this.store.getRunContext(run.project.id, run.runID))?.contextID
-    const resolved = await this.resolveSharedSession(sessionID, effectiveContextID)
+    const resolved = await this.resolveSharedSession(sessionID, effectiveContextID, run.workflowSnapshot)
     await this.store.putRunSharedSession(run.project.id, run.runID, {
       schemaVersion: 1, sessionRef: resolved.sessionRef, source: resolved.source, at: this.now(),
     })

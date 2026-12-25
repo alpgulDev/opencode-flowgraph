@@ -372,7 +372,10 @@ per node. Sharing the conversation keeps the provider's prompt-cache prefix
 - `runSessionID` mirrors the shared session for display/navigation only:
   scope finalization is disabled in this mode so the engine never interrupts
   a session it does not own, and cancel/timeout interrupt only when the
-  session's latest submission is the workflow's own turn.
+  session's latest submission is the workflow's own turn. It stays `null`
+  until the shared session exists on the server (a draft client session ID or
+  a reserved reference is bound in the sidecar but not published), and is set
+  when the first turn is admitted on the confirmed session.
 - Requires `sessions.sharedActiveSession` and `sessions.agentSwitchPerTurn`;
   validation rejects `single` workflows on harnesses without them.
 

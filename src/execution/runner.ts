@@ -1333,6 +1333,14 @@ export class WorkflowRunner {
             proceed: false as const,
           }
         }
+        // Publish the now-confirmed shared session for display/navigation.
+        // Admission leaves runSessionID null when the bound ref did not exist
+        // on the server yet (draft/reserved); the missing->create branch above
+        // already repointed it, so this also covers a reserved ref that turned
+        // out to exist. Never publish before this point.
+        if (run.runSessionID !== sessionRef) {
+          run = await this.update(run, (draft) => { draft.runSessionID = sessionRef })
+        }
         const created: ActiveStep = { ...active, sessionID: sessionRef, phase: "ready", startedAt: this.now() }
         const updated = await this.activateStep(run, branch, created)
         await this.store.putStep(updated.project.id, stepRecord(updated, created))

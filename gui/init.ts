@@ -362,14 +362,17 @@ export default plugin.defineWindow((ctx) => {
       : undefined
     if (directory) knownDirectories.set(`${serverId}\n${runSessionID}`, directory)
     changed.Fire()
-    openSession(serverId, runSessionID)
     task.spawn(async () => {
       const deadline = Date.now() + SESSION_WAIT_MS
       while (!disposed && Date.now() < deadline) {
         if (findSessionOn(runSessionID, serverId)) break
         await task.wait(0.25)
       }
-      if (!disposed) Layout.OpenPanel(TAB_ID, { sessionId: runSessionID })
+      if (disposed) return
+      // Only open the tab once the host knows the session: opening a ref the
+      // server has not created yet surfaces as a "Session not found" toast.
+      openSession(serverId, runSessionID)
+      Layout.OpenPanel(TAB_ID, { sessionId: runSessionID })
     })
   }
 

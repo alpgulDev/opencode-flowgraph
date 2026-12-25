@@ -970,21 +970,27 @@ export default Plugin.define({
     }
 
     const openPanelInSession = (sessionID: string) => {
-      context.ui.tabs.open(sessionID)
-      context.ui.tabs.focus(sessionID)
-      context.ui.router.navigate({ type: "session", sessionID })
       let attempts = 0
+      let navigated = false
       const attempt = () => {
-        const route = context.ui.router.current()
         let known = false
         try {
           known = context.data.session.get(sessionID) !== undefined
         } catch {
           known = false
         }
-        const ready = route.type === "session" && route.sessionID === sessionID && known
+        // Navigate only once the host knows the session: routing to a ref the
+        // server has not created yet surfaces as a "Session not found" toast.
+        if (known && !navigated) {
+          navigated = true
+          context.ui.tabs.open(sessionID)
+          context.ui.tabs.focus(sessionID)
+          context.ui.router.navigate({ type: "session", sessionID })
+        }
+        const route = context.ui.router.current()
+        const ready = navigated && route.type === "session" && route.sessionID === sessionID && known
         if (ready && context.ui.panel.open(PANEL)) return
-        if (++attempts < 10) {
+        if (++attempts < 40) {
           setTimeout(attempt, 50)
           return
         }

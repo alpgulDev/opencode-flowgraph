@@ -8,6 +8,9 @@ type Calls = {
   interrupt?: Record<string, unknown>
   switchAgent?: Record<string, unknown>
   switchModel?: Record<string, unknown>
+  revertStage?: Record<string, unknown>
+  revertCommit?: Record<string, unknown>
+  revertClear?: Record<string, unknown>
 }
 
 function context(options: {
@@ -21,6 +24,7 @@ function context(options: {
   options?: Record<string, unknown>
   locationDirectory?: string
   switchable?: boolean
+  revertable?: boolean
   subscribe?: (options?: { types?: readonly string[]; signal?: AbortSignal }) => AsyncIterable<unknown>
 } = {}): OpenCodePluginContext {
   const calls = options.calls ?? {}
@@ -81,6 +85,26 @@ function context(options: {
             switchModel: async (input: Record<string, unknown>) => {
               calls.switchModel = input
               sessionState.model = input.model
+            },
+          }
+        : {}),
+      ...(options.revertable === true
+        ? {
+            revert: {
+              stage: async (input: Record<string, unknown>) => {
+                calls.revertStage = input
+                return { messageID: input.messageID, files: [] }
+              },
+              commit: async (input: Record<string, unknown>) => {
+                calls.revertCommit = input
+                const messages = options.messages ?? []
+                const at = messages.findIndex((message) => (message as { id?: string }).id === calls.revertStage?.messageID)
+                if (at >= 0) messages.splice(at)
+                sessionState.outcome = "succeeded"
+              },
+              clear: async (input: Record<string, unknown>) => {
+                calls.revertClear = input
+              },
             },
           }
         : {}),
@@ -523,9 +547,17 @@ describe("OpenCodeAdapter", () => {
     expect(await adapterFor(used).resumeSession!({
       ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
     })).toBe("reusable")
+    // Terminal failed/interrupted with an idle timestamp is quiescent and
+    // reusable for shared sessions: `single` has no fresh-session fallback,
+    // so "incompatible" here would deadlock every retry after a provider
+    // failure (e.g. a free-limit turn) until a successful turn that can
+    // never start.
     expect(await adapterFor({ ...used, outcome: "failed" }).resumeSession!({
       ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
-    })).toBe("incompatible")
+    })).toBe("reusable")
+    expect(await adapterFor({ ...used, outcome: "interrupted" }).resumeSession!({
+      ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
+    })).toBe("reusable")
     expect(await adapterFor({ ...used, time: { created: 1, updated: 4, busy: 4, idle: 3 } }).resumeSession!({
       ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
     })).toBe("active")
@@ -535,6 +567,67 @@ describe("OpenCodeAdapter", () => {
     expect(await adapterFor({ ...used, location: { directory: "/other" } }).resumeSession!({
       ref: "sess_user", agentRef: "modeled", metadata: {}, shared: true,
     })).toBe("incompatible")
+  })
+
+  it("submits a new turn after a terminal failed turn on an idle session", async () => {
+    const calls: Calls = {}
+    const adapter = new OpenCodeAdapter(context({
+      calls,
+      session: {
+        id: "sess_1",
+        time: { created: 1, updated: 4, busy: 3, idle: 4 },
+        outcome: "failed",
+      },
+    }))
+    await adapter.submit({ session: "sess_1", submission: "msg_retry", text: "retry" })
+    expect(calls.prompt).toEqual({ sessionID: "sess_1", id: "msg_retry", text: "retry" })
+
+    const unknown = new OpenCodeAdapter(context({
+      session: {
+        id: "sess_1",
+        time: { created: 1, updated: 4, idle: 4 },
+      },
+    }))
+    await expect(unknown.submit({ session: "sess_1", submission: "msg_new", text: "next" }))
+      .rejects.toThrow(/unknown/)
+  })
+
+  it("reverts a shared conversation to before the failed submission when the host supports it", async () => {
+    const calls: Calls = {}
+    const messages = [
+      { id: "msg_ok", type: "user", time: { created: 1 } },
+      { id: "msg_failed", type: "user", time: { created: 2 } },
+      { id: "msg_idle_failed", type: "assistant", time: { created: 3 }, outcome: "failed" },
+    ]
+    const adapter = new OpenCodeAdapter(context({
+      calls,
+      revertable: true,
+      session: {
+        id: "sess_1",
+        time: { created: 1, updated: 4, busy: 3, idle: 4 },
+        outcome: "failed",
+      },
+      messages,
+    }))
+    expect(adapter.capabilities.sessions.revertConversation).toBe(true)
+    await expect(adapter.revertConversation!({ session: "sess_1", beforeSubmission: "msg_failed" }))
+      .resolves.toBe(true)
+    expect(calls.revertStage).toEqual({ sessionID: "sess_1", messageID: "msg_failed", files: true })
+    expect(calls.revertCommit).toEqual({ sessionID: "sess_1" })
+    expect(messages.map((message) => message.id)).toEqual(["msg_ok"])
+
+    // Not the latest submission: fail closed without staging anything.
+    calls.revertStage = undefined
+    await expect(adapter.revertConversation!({ session: "sess_1", beforeSubmission: "msg_failed" }))
+      .resolves.toBe(false)
+    expect(calls.revertStage).toBeUndefined()
+  })
+
+  it("reports no conversation revert when the host session API lacks it", async () => {
+    const adapter = new OpenCodeAdapter(context({}))
+    expect(adapter.capabilities.sessions.revertConversation).toBe(false)
+    await expect(adapter.revertConversation!({ session: "sess_1", beforeSubmission: "msg_x" }))
+      .resolves.toBe(false)
   })
 
   it("interrupts a shared session only for the caller's exact latest submission", async () => {

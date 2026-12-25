@@ -364,7 +364,17 @@ per node. Sharing the conversation keeps the provider's prompt-cache prefix
   command, is created the same way and the sidecar repointed);
   `missing`/`incompatible` on a previously used binding blocks with an
   explanation — `single` never silently falls back to a different fresh
-  session, because that would silently become `multi`.
+  session, because that would silently become `multi`. A terminal
+  `failed`/`interrupted` outcome with an idle timestamp is quiescent and
+  reusable (eligibility is quiescence, not outcome), so a provider failure
+  such as a free-limit turn cannot deadlock its own retry. When the
+  previous step on the session ended `failed`, `interrupted`, or
+  `abandoned` and the adapter advertises `sessions.revertConversation`, the
+  engine first asks it to revert the conversation to before that attempt
+  (stage + commit, file snapshot restored, removal verified by inspection);
+  the adapter refuses unless the attempt is still the latest submission,
+  the session is idle and permission-free — otherwise admission continues
+  on the quiescent session as-is.
 - The first turn to a session carries the full objective prompt; later turns
   are short append-only prompts. Native usage/audit snapshots are cumulative
   for the session, so each step baselines them before its first submission

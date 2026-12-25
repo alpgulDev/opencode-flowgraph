@@ -83,6 +83,8 @@ export const HarnessCapabilitiesSchema = z
         sharedActiveSession: z.boolean().optional(),
         /** Can change a session's agent (and model) between turns without recreating it. Requires sharedActiveSession. */
         agentSwitchPerTurn: z.boolean().optional(),
+        /** Can truncate a session's conversation back to before a given submission (revert), restoring its file snapshot. Requires sharedActiveSession. */
+        revertConversation: z.boolean().optional(),
       })
       .strict(),
 
@@ -172,6 +174,21 @@ export interface HarnessAdapter {
    * instead of running it under the wrong agent.
    */
   switchAgent?(input: { session: SessionRef; agentRef: string }): Promise<void>
+
+  /**
+   * Truncate the session's conversation to before `beforeSubmission` (the
+   * failed/interrupted turn being retried), restoring the file snapshot from
+   * that point. Only called in `single` mode, before re-admitting a retried
+   * step whose previous attempt ended failed/interrupted. Must fail closed:
+   * resolve `false` (never throw partial state) unless the session is
+   * quiescent, `beforeSubmission` is still the latest user submission, no
+   * permission is pending, and post-revert inspection proves the submission
+   * is gone and the session is idle. Resolve `true` only on that proof.
+   */
+  revertConversation?(input: {
+    session: SessionRef
+    beforeSubmission: SubmissionRef
+  }): Promise<boolean>
 
   listAgents(): Promise<AgentDescriptor[]>
   /** Re-resolve at admission time; return selectable=false with a reason if unusable. */

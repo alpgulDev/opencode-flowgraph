@@ -9,6 +9,7 @@ import type {
   SessionRecoveryState,
   SessionRef,
   SessionReuseState,
+  SubmissionRef,
   SubmissionState,
 } from "../../execution/harness.js"
 import { auditFromMessages, hasProviderAccounting, latestIdle, usageFromSession } from "./results.js"
@@ -101,6 +102,20 @@ export type OpenCodeConnection = {
       sessionID: string
       model: { providerID: string; id: string; variant?: string }
     }): Promise<void>
+    /**
+     * Conversation revert (stage + commit), as exposed by the OpenCode client
+     * session API. Not part of every plugin SessionDomain surface, so it is
+     * feature-detected at runtime exactly like switchAgent/switchModel.
+     */
+    revert?: {
+      stage(input: {
+        sessionID: string
+        messageID: string
+        files?: boolean
+      }): Promise<unknown>
+      commit(input: { sessionID: string }): Promise<unknown>
+      clear?(input: { sessionID: string }): Promise<unknown>
+    }
   }
   readonly permission: {
     list(input: { sessionID: string }): Promise<readonly OpenCodePermissionRequest[]>
@@ -303,6 +318,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
         reuse: true,
         sharedActiveSession: true,
         agentSwitchPerTurn: typeof ctx.session.switchAgent === "function",
+        revertConversation:
+          typeof ctx.session.revert?.stage === "function" &&
+          typeof ctx.session.revert?.commit === "function",
       },
       results: direct
         ? { mechanism: "none", corrections: false }
@@ -528,8 +546,17 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const busy = session.time?.busy === undefined ? undefined : epoch(session.time.busy)
       if (busy !== undefined && (idle === undefined || busy > idle)) return "active"
       if (idle === undefined) return busy === undefined && session.outcome === undefined ? "reusable" : "active"
-      if (session.outcome === "succeeded") return "reusable"
-      if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
+      // A failed/interrupted outcome with an idle timestamp is a quiescent
+      // terminal turn, not an incompatible session: the engine re-admits a
+      // shared session only after the previous step reached a terminal
+      // checkpoint record, and `single` has no fresh-session fallback, so
+      // treating it as incompatible would deadlock the retry forever (no
+      // turn can start to replace the outcome). Eligibility is quiescence.
+      if (
+        session.outcome === "succeeded" ||
+        session.outcome === "failed" ||
+        session.outcome === "interrupted"
+      ) return "reusable"
       return "unknown"
     }
     const agent = await this.resolveAgent(input.agentRef).catch(() => undefined)
@@ -618,6 +645,44 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
+  async revertConversation(input: {
+    session: SessionRef
+    beforeSubmission: SubmissionRef
+  }): Promise<boolean> {
+    const revert = this.ctx.session.revert
+    if (typeof revert?.stage !== "function" || typeof revert?.commit !== "function") return false
+    try {
+      const session = await this.ctx.session.get({ sessionID: input.session })
+      if (session.id !== input.session) return false
+      const idle = session.time?.idle === undefined ? undefined : epoch(session.time.idle)
+      const busy = session.time?.busy === undefined ? undefined : epoch(session.time.busy)
+      if (idle === undefined || (busy !== undefined && busy > idle)) return false
+      const permissions = await this.pendingPermissions(input.session)
+      if (permissions.state !== "none") return false
+      const messages = normalizeMessages(await this.ctx.session.context({ sessionID: input.session }))
+      if (latestSubmission(messages) !== input.beforeSubmission) return false
+      await revert.stage({
+        sessionID: input.session,
+        messageID: input.beforeSubmission,
+        files: true,
+      })
+      try {
+        await revert.commit({ sessionID: input.session })
+      } catch (error) {
+        await revert.clear?.({ sessionID: input.session }).catch(() => undefined)
+        throw error
+      }
+      const verified = await this.ctx.session.get({ sessionID: input.session })
+      const verifiedIdle = verified.time?.idle === undefined ? undefined : epoch(verified.time.idle)
+      const verifiedBusy = verified.time?.busy === undefined ? undefined : epoch(verified.time.busy)
+      if (verifiedIdle === undefined || (verifiedBusy !== undefined && verifiedBusy > verifiedIdle)) return false
+      const after = normalizeMessages(await this.ctx.session.context({ sessionID: input.session }))
+      return !after.some((message) => message.id === input.beforeSubmission)
+    } catch {
+      return false
+    }
+  }
+
   async submit(input: {
     session: SessionRef
     submission: string
@@ -643,9 +708,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (busy !== undefined || session.outcome !== undefined) {
         throw new Error("OpenCode session state is unknown; refusing to start a duplicate turn")
       }
-    } else if (session.outcome !== "succeeded") {
-      throw new Error("OpenCode session is not in a reusable terminal state")
+    } else if (session.outcome === undefined) {
+      throw new Error("OpenCode session state is unknown; refusing to start a duplicate turn")
     }
+    // Any terminal outcome (succeeded/failed/interrupted) with an idle
+    // timestamp newer than busy is quiescent: continuing the conversation
+    // after a failed turn is the normal native flow, and the busy check
+    // above (not the last outcome) is what prevents an overlapping turn.
     await this.ctx.session.prompt({
       sessionID: input.session,
       id: input.submission,

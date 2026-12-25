@@ -212,6 +212,54 @@ describe("executionMode single (shared session turns)", () => {
     expect(fixture.native.prompts[0]!.sessionID).toBe("ses_created_2")
   })
 
+  it("reverts to before an interrupted turn and re-runs the node on the same shared session", async () => {
+    const fixture = makeHarness(new MemoryStorage(), (_input, call) => call === 1
+      ? { outcome: "interrupted", usage: turnUsage() }
+      : { report: { outcome: "done", summary: "recovered", feedback: "", evidence: [] }, usage: turnUsage() },
+    { revertConversation: true })
+    fixture.native.seedSession("ses_user", { idle: true, outcome: "succeeded" })
+    const run = await createSingleRun(fixture.store, oneSource, "ses_user")
+    const runner = fixture.newRunner()
+    await runner.start(run.project.id, run.runID)
+    const blocked = await waitForRun(
+      fixture.store, run.project.id, run.runID,
+      (item) => item.status === "blocked" && item.blocker?.type === "node_interrupted",
+    )
+    expect(fixture.native.prompts).toHaveLength(1)
+    const failedPrompt = fixture.native.prompts[0]!.promptMessageID
+
+    await runner.resume(run.project.id, run.runID, blocked.revision, "req-retry-revert", true)
+    const final = await waitForRun(fixture.store, run.project.id, run.runID, (item) => item.status === "completed")
+
+    expect(final.status).toBe("completed")
+    expect(fixture.native.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_user", "ses_user"])
+    expect(fixture.native.reverts).toEqual([{ sessionID: "ses_user", beforeSubmission: failedPrompt }])
+    const messages = fixture.native.sessions.get("ses_user")?.messages ?? []
+    expect(messages.some((message) => message.id === failedPrompt)).toBe(false)
+  })
+
+  it("still re-runs the node after an interrupted turn when revert is unavailable", async () => {
+    const fixture = makeHarness(new MemoryStorage(), (_input, call) => call === 1
+      ? { outcome: "interrupted", usage: turnUsage() }
+      : { report: { outcome: "done", summary: "recovered", feedback: "", evidence: [] }, usage: turnUsage() })
+    expect(fixture.native.capabilities.sessions.revertConversation).toBeUndefined()
+    fixture.native.seedSession("ses_user", { idle: true, outcome: "succeeded" })
+    const run = await createSingleRun(fixture.store, oneSource, "ses_user")
+    const runner = fixture.newRunner()
+    await runner.start(run.project.id, run.runID)
+    const blocked = await waitForRun(
+      fixture.store, run.project.id, run.runID,
+      (item) => item.status === "blocked" && item.blocker?.type === "node_interrupted",
+    )
+
+    await runner.resume(run.project.id, run.runID, blocked.revision, "req-retry-append", true)
+    const final = await waitForRun(fixture.store, run.project.id, run.runID, (item) => item.status === "completed")
+
+    expect(final.status).toBe("completed")
+    expect(fixture.native.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_user", "ses_user"])
+    expect(fixture.native.reverts).toEqual([])
+  })
+
   it("creates a native session when the caller-supplied session does not exist yet (draft)", async () => {
     const fixture = makeHarness(new MemoryStorage(), () => ({
       report: { outcome: "done", summary: "done", feedback: "", evidence: [] },

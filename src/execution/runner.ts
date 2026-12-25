@@ -1243,6 +1243,7 @@ export class WorkflowRunner {
         // A previous step still owning this session blocks admission. A
         // different adopted session (explicit sessionID superseding the
         // context binding) replaces the claim instead of inheriting it.
+        let previousStep: StepRecord | undefined
         if (association && association.sessionRef === sessionRef &&
             association.lastRunID !== undefined && association.lastStepID !== undefined &&
             association.lastStepID !== active.stepID) {
@@ -1250,10 +1251,28 @@ export class WorkflowRunner {
           if (!last) {
             return { run: await this.blockReuse(run, branch, blockedStep, "unknown"), proceed: false as const }
           }
+          previousStep = last
           if (last.sessionID === association.sessionRef &&
               (last.status === "running" || last.status === "ambiguous")) {
             return { run: await this.blockReuse(run, branch, blockedStep, "active"), proceed: false as const }
           }
+        }
+        // Retried step after a failed/interrupted/abandoned attempt on this
+        // shared session: prefer a clean conversation revert to before that
+        // attempt when the harness supports it. The adapter must prove the
+        // attempt is still the latest submission, the session is idle and
+        // permission-free, and verify removal afterwards; on any doubt it
+        // returns false and admission continues on the quiescent session
+        // as-is (a failed outcome alone never blocks a shared retry).
+        if (previousStep?.sessionID === sessionRef && previousStep.promptMessageID !== undefined &&
+            (previousStep.status === "failed" || previousStep.status === "interrupted" ||
+              previousStep.status === "abandoned") &&
+            this.harness.capabilities.sessions.revertConversation === true &&
+            typeof this.harness.revertConversation === "function") {
+          const beforeSubmission = previousStep.promptMessageID
+          await this.native("revert conversation", `${sessionRef}:${beforeSubmission}`, () =>
+            this.harness.revertConversation!({ session: sessionRef, beforeSubmission }),
+          ).catch(() => false)
         }
         const state: SessionReuseState = await this.native("resume session", sessionRef, () =>
           this.harness.resumeSession!({

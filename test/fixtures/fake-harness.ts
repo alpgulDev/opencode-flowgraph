@@ -66,6 +66,8 @@ export type FakeHarnessOptions = {
   notifications?: boolean
   /** Declare `executionMode: single` support (shared session + agent switching). */
   sharedSession?: boolean
+  /** Declare conversation-revert support for shared-session retries. */
+  revertConversation?: boolean
   /** Accumulate usage/audit per session instead of reporting the last turn only. */
   cumulativeAccounting?: boolean
 }
@@ -109,6 +111,7 @@ export class FakeHarness implements HarnessAdapter {
   readonly capabilities: HarnessCapabilities
   readonly prompts: PromptLog[] = []
   readonly switches: Array<{ sessionID: string; agentRef: string }> = []
+  readonly reverts: Array<{ sessionID: string; beforeSubmission: string }> = []
   createSessionCalls = 0
   readonly inspectCalls: SessionRef[] = []
   readonly permissionCalls: SessionRef[] = []
@@ -135,6 +138,7 @@ export class FakeHarness implements HarnessAdapter {
         ...(options.sharedSession === true
           ? { sharedActiveSession: true, agentSwitchPerTurn: true }
           : {}),
+        ...(options.revertConversation === true ? { revertConversation: true } : {}),
       },
       results: {
         mechanism: options.resultsMechanism ?? "native_tool",
@@ -273,8 +277,13 @@ export class FakeHarness implements HarnessAdapter {
     if (input.shared === true) {
       if ((this.permissions.get(input.ref) ?? []).length > 0) return "active"
       if (session.idle === undefined) return session.messages.length === 0 ? "reusable" : "active"
-      if (session.outcome === "succeeded") return "reusable"
-      if (session.outcome === "failed" || session.outcome === "interrupted") return "incompatible"
+      // Quiescence-only for shared sessions: a terminal failed/interrupted
+      // outcome with an idle timestamp is reusable (no fresh fallback exists).
+      if (
+        session.outcome === "succeeded" ||
+        session.outcome === "failed" ||
+        session.outcome === "interrupted"
+      ) return "reusable"
       return "unknown"
     }
     if (session.agent !== input.agentRef) return "incompatible"
@@ -301,6 +310,38 @@ export class FakeHarness implements HarnessAdapter {
     this.switches.push({ sessionID: input.session, agentRef: input.agentRef })
     session.agent = input.agentRef
     session.model = agent.model ?? { providerID: "test", id: "model" }
+  }
+
+  async revertConversation(input: {
+    session: string
+    beforeSubmission: string
+  }): Promise<boolean> {
+    const session = this.sessions.get(input.session)
+    if (!session || session.idle === undefined) return false
+    if ((this.permissions.get(input.session) ?? []).length > 0) return false
+    let latestUser: string | undefined
+    for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+      if (session.messages[index]!.type === "user") {
+        latestUser = session.messages[index]!.id
+        break
+      }
+    }
+    if (latestUser !== input.beforeSubmission) return false
+    const at = session.messages.findIndex((message) => message.id === input.beforeSubmission)
+    if (at < 0) return false
+    session.messages.length = at
+    let outcome: SessionState["outcome"]
+    for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+      const candidate = session.messages[index]!.outcome
+      if (candidate !== undefined) {
+        outcome = candidate
+        break
+      }
+    }
+    session.outcome = outcome
+    session.submission = outcome === undefined ? undefined : session.submission
+    this.reverts.push({ sessionID: input.session, beforeSubmission: input.beforeSubmission })
+    return true
   }
 
   async submit(input: {

@@ -9,7 +9,7 @@ import type { RunStatus } from "./state/types.js"
 import { parseWorkflowCommand } from "./command.js"
 import { listLocatedRuns, waitForRunSession, watchRunGraph, type LocatedRun } from "./ui/runs.js"
 import { leavePageDestination } from "./ui/navigation.js"
-import { errorDetail } from "./util/redact.js"
+import { errorDetail, isRunNotFoundError } from "./util/redact.js"
 import { withTimeout } from "./util/timeout.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { renderRunGraphDiagram, type GraphTone } from "./ui/graph.js"
@@ -173,6 +173,18 @@ function WorkflowGraph(props: {
       return true
     } catch (cause) {
       if (current !== generation) return false
+      if (isRunNotFoundError(cause)) {
+        // The run was deleted (possibly from the other graph instance):
+        // drop the stale snapshot instead of rendering it forever.
+        stopWatching?.()
+        stopWatching = undefined
+        update((draft) => {
+          draft.graph = null
+          draft.sourceKey = null
+        })
+        setError(null)
+        return false
+      }
       setError(errorDetail(cause, "Unable to load the workflow graph"))
       return false
     }
@@ -411,13 +423,15 @@ function WorkflowGraph(props: {
     const current = graph()
     const source = props.source()
     if (!current || !source) return
-    if (!isTerminalRunStatus(current.status)) {
-      toast("Only a finished run can be deleted. Cancel the run first.")
+    if (current.status === "running" || current.status === "pausing") {
+      toast("Cancel the run first, then delete it.")
       return
     }
     const ok = await context.ui.dialog.confirm({
       title: "Delete workflow run?",
-      message: "This permanently removes the run record. Native sessions are kept.",
+      message: isTerminalRunStatus(current.status)
+        ? "This permanently removes the run record. Native sessions are kept."
+        : "This permanently removes the run record. Native sessions are kept. The run will be cancelled first.",
       label: { confirm: "Delete run", cancel: "Keep run" },
     })
     if (!ok) return

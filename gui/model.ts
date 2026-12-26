@@ -330,6 +330,12 @@ export function errorType(error: unknown): string | undefined {
   return typeof tag === "string" ? tag.slice(0, 120) : undefined
 }
 
+/** True when an RPC failure means the run record no longer exists (e.g. it was deleted). */
+export function isRunNotFoundError(error: unknown): boolean {
+  if (errorType(error) === "not_found") return true
+  return /workflow (run )?not found/iu.test(errorMessage(error, ""))
+}
+
 export function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new TimeoutError(message)), ms)

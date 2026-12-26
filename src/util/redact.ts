@@ -46,3 +46,9 @@ export function errorType(error: unknown): string | undefined {
   const tag = record._tag ?? record.type ?? record.name
   return typeof tag === "string" ? tag.slice(0, 120) : undefined
 }
+
+/** True when an RPC failure means the run record no longer exists (e.g. it was deleted). */
+export function isRunNotFoundError(error: unknown): boolean {
+  if (errorType(error) === "not_found") return true
+  return /workflow (run )?not found/iu.test(errorMessage(error, ""))
+}

@@ -9,6 +9,7 @@ import {
   errorDetail,
   graphControlTitle,
   harnessLines,
+  isRunNotFoundError,
   isTerminalRunStatus,
   harnessWarnings,
   listLocatedRuns,
@@ -274,6 +275,8 @@ describe("RPC presentation client", () => {
       expect(errorDetail(error, "fallback")).toBe("Bearer [redacted] failed: currentRevision 2")
     }
     expect(() => unwrapRpcOutput({ ok: true, status: 200, json: { output: undefined } })).toThrow(/no output/u)
+    expect(isRunNotFoundError(new RpcCallError("workflow not found: run_1", { type: "not_found" }))).toBe(true)
+    expect(isRunNotFoundError(new RpcCallError("stale revision", { type: "stale_revision" }))).toBe(false)
   })
 
   it("discovers projects and worktrees while tolerating unavailable locations", async () => {

@@ -25,6 +25,7 @@ import {
   graphControlTitle,
   harnessLines,
   harnessWarnings,
+  isRunNotFoundError,
   isTerminalRunStatus,
   jsonData,
   legacyReadOnlyPanelLine,
@@ -226,6 +227,15 @@ export default plugin.defineWindow((ctx) => {
       return true
     } catch (cause) {
       if (state.generation !== expectedGeneration) return false
+      if (isRunNotFoundError(cause)) {
+        // The run was deleted (possibly from another panel): drop the stale
+        // snapshot instead of rendering it forever.
+        stopWatcher(state)
+        state.graph = undefined
+        state.error = undefined
+        updateIfActive(state)
+        return false
+      }
       state.error = errorDetail(cause, "Unable to load the workflow graph")
       updateIfActive(state)
       return false
@@ -691,10 +701,16 @@ export default plugin.defineWindow((ctx) => {
 
   async function removeRun(state: PanelState) {
     const value = state.graph
-    if (!value || readOnlyRun(value) || !isTerminalRunStatus(value.status)) return
+    if (!value || readOnlyRun(value)) return
+    if (value.status === "running" || value.status === "pausing") {
+      toast("Cancel the run first, then delete it.", "error")
+      return
+    }
     const ok = await Dialog.ConfirmAsync({
       title: "Delete workflow run?",
-      body: "This permanently removes the run record. Native sessions are kept.",
+      body: isTerminalRunStatus(value.status)
+        ? "This permanently removes the run record. Native sessions are kept."
+        : "This permanently removes the run record. Native sessions are kept. The run will be cancelled first.",
       confirmLabel: "Delete run",
       cancelLabel: "Keep run",
       destructive: true,
@@ -994,7 +1010,7 @@ export default plugin.defineWindow((ctx) => {
             text: "Delete",
             size: "small",
             variant: "outline",
-            disabled: !isTerminalRunStatus(value.status) || locked,
+            disabled: value.status === "running" || value.status === "pausing" || locked,
             help,
             onPress: view.Handler(() => {
               void removeRun(state)

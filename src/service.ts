@@ -17,7 +17,7 @@ import { KeyedMutex } from "./util/mutex.js"
 import { activeSteps, blockersOf, definitionOf, executionBudget, executionElapsed, initialize, projectCheckpoint, reviewGateID } from "./execution/checkpoint.js"
 import { supervisionOutput } from "./supervision.js"
 import { isTerminalStatus, recoveryCheckpointRequiresConfirmation, runControls } from "./execution/lifecycle.js"
-import { newRunID } from "./util/ids.js"
+import { newRequestID, newRunID } from "./util/ids.js"
 import { sha256 } from "./util/hash.js"
 import { errorMessage } from "./util/redact.js"
 import { zeroUsage } from "./execution/results.js"
@@ -715,11 +715,14 @@ export class WorkflowService {
   }
 
   /**
-   * Permanently deletes a finished run record and its run-scoped sidecars.
-   * Only terminal runs owned by this harness can be deleted; native sessions
-   * and conversation history are never touched. Because the idempotency
-   * index entry is removed with the run, the same client requestID may start
-   * a fresh run afterwards.
+   * Permanently deletes a run record and its run-scoped sidecars. Terminal
+   * runs are deleted directly; a blocked or paused run is cancelled first
+   * (active native work is interrupted and reconciled) and then deleted, so
+   * a stopped run never has to be cancelled and deleted in two steps.
+   * Running and pausing runs are rejected. Native sessions and conversation
+   * history are never touched. Because the idempotency index entry is
+   * removed with the run, the same client requestID may start a fresh run
+   * afterwards.
    */
   async deleteRun(runID: string, expectedRevision: number): Promise<{ deleted: true }> {
     const run = await this.requireRun(runID)
@@ -728,9 +731,11 @@ export class WorkflowService {
     if (!access.owned) throw new NotResumableError(access.message)
     if (await this.runner.ownedByOtherController(run)) throw new RunOwnershipError()
     if (run.revision !== expectedRevision) throw new RevisionConflictError(run.revision)
-    if (!isTerminalStatus(run.status)) {
+    if (run.status === "blocked" || run.status === "paused") {
+      await this.runner.cancel(this.project.id, run.runID, run.revision, newRequestID())
+    } else if (!isTerminalStatus(run.status)) {
       throw new InvalidStateError(
-        "only a completed, failed, or cancelled run can be deleted; cancel the run first",
+        "only a completed, failed, cancelled, blocked, or paused run can be deleted; cancel a running run first",
       )
     }
     if (!(await this.store.deleteRun(this.project.id, run.runID))) {

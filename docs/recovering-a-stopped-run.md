@@ -87,6 +87,13 @@ Devam etme anında şunlar olur:
   denemenin dosya değişiklikleri çalışma alanında kalır.
 - Önceki node'lar tekrar çalışmaz; sonuçlar korunur.
 
+### Devam etmek istemiyorsanız
+
+Run'ı silmek isterseniz `blocked` run'ı ayrıca iptal etmenize gerek yoktur:
+panelde **Delete** butonuna basın (TUI'da **`d`** tuşu). Run önce iptal
+edilir, sonra kaydı kalıcı olarak silinir. Onay penceresinde bu açıkça
+söylenir. Native session'daki konuşma geçmişine dokunulmaz.
+
 ### Terminal kullananlar
 
 Bağımsız CLI ile çalıştırdıysanız aynı işlem komutla yapılır:

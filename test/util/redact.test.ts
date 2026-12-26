@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { errorDetail, errorMessage } from "../../src/util/redact.js"
+import { errorDetail, errorMessage, isRunNotFoundError } from "../../src/util/redact.js"
 
 describe("errorMessage", () => {
   it("reads Error messages", () => {
@@ -34,5 +34,21 @@ describe("errorDetail", () => {
 
   it("leaves errors without diagnostics unchanged", () => {
     expect(errorDetail({ message: "workflow not found: test" }, "fallback")).toBe("workflow not found: test")
+  })
+})
+
+describe("isRunNotFoundError", () => {
+  it("recognizes the not_found RPC tag", () => {
+    expect(isRunNotFoundError({ _tag: "RpcError", type: "not_found", message: "workflow not found: run_1" })).toBe(true)
+  })
+
+  it("recognizes the not-found message without a tag", () => {
+    expect(isRunNotFoundError(new Error("workflow run not found: run_1"))).toBe(true)
+  })
+
+  it("rejects unrelated failures", () => {
+    expect(isRunNotFoundError({ type: "stale_revision", message: "stale revision; current revision is 3" })).toBe(false)
+    expect(isRunNotFoundError(new Error("workflow validation failed"))).toBe(false)
+    expect(isRunNotFoundError(undefined)).toBe(false)
   })
 })

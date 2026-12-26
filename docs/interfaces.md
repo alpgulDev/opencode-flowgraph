@@ -117,18 +117,21 @@ Omit `nodeID` when exactly one human step is waiting. A decision is stored as a 
 | `resumeRun` | Resume, with explicit confirmation for ambiguous retries |
 | `respondRun` | Answer a waiting human step with a declared outcome and feedback |
 | `cancelRun` | Cancel future execution and interrupt active work |
-| `deleteRun` | Permanently delete a finished run record with a revision precondition |
+| `deleteRun` | Permanently delete a run record with a revision precondition (blocked/paused runs are cancelled first) |
 
 Every `RunSummary` includes the client `requestID`, so `listRuns` and control responses can be correlated without a second read.
 
-`deleteRun` permanently removes a finished (`completed`, `failed`, or
-`cancelled`) run record and its run-scoped sidecars — steps, reports, reuse
-waits, the stored source, harness/context/shared-session sidecars, and its
-idempotency index entry, so the same client `requestID` may start a fresh run
-afterwards. It requires the current revision, rejects non-terminal runs
-(`invalid_state`; cancel first), and rejects runs owned by another harness or
-live controller. Native sessions and conversation history are never deleted;
-use `retireContext` to deactivate session reuse for a task context.
+`deleteRun` permanently removes a run record and its run-scoped sidecars —
+steps, reports, reuse waits, the stored source,
+harness/context/shared-session sidecars, and its idempotency index entry, so
+the same client `requestID` may start a fresh run afterwards. It requires the
+current revision. Terminal runs (`completed`, `failed`, `cancelled`) are
+deleted directly; a `blocked` or `paused` run is cancelled first (active
+native work is interrupted and reconciled) and then deleted, so a stopped run
+never survives as undeletable. `running` and `pausing` runs are rejected
+(`invalid_state`; cancel first), as are runs owned by another harness or live
+controller. Native sessions and conversation history are never deleted; use
+`retireContext` to deactivate session reuse for a task context.
 
 Event: `runUpdated` with project, run, workflow, status, current node, revision, timestamp, and blocker. Events are live-only notifications; reconnecting clients must call `getRun` or `listRuns`.
 

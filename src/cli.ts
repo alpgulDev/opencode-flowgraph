@@ -1112,10 +1112,8 @@ async function deleteRun(context: Context): Promise<number> {
     const store = storeFor(context)
     const run = await store.getRun(context.project.id, runID)
     if (!run || run.project.canonical !== context.project.canonical) throw new CliRunNotFoundError(runID)
-    if (!isTerminalStatus(run.status)) {
-      throw new Error(
-        `run ${runID} is ${run.status}; only a completed, failed, or cancelled run can be deleted (cancel it first)`,
-      )
+    if (run.status === "running" || run.status === "pausing") {
+      throw new Error(`run ${runID} is ${run.status}; cancel it before deleting`)
     }
     await store.deleteRun(context.project.id, runID)
     if (context.flags.json) jsonLine(context, { deleted: true, runID })

@@ -612,7 +612,7 @@ describe("OpenCodeAdapter", () => {
     expect(adapter.capabilities.sessions.revertConversation).toBe(true)
     await expect(adapter.revertConversation!({ session: "sess_1", beforeSubmission: "msg_failed" }))
       .resolves.toBe(true)
-    expect(calls.revertStage).toEqual({ sessionID: "sess_1", messageID: "msg_failed", files: true })
+    expect(calls.revertStage).toEqual({ sessionID: "sess_1", messageID: "msg_failed", files: false })
     expect(calls.revertCommit).toEqual({ sessionID: "sess_1" })
     expect(messages.map((message) => message.id)).toEqual(["msg_ok"])
 

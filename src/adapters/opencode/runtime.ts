@@ -661,10 +661,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (permissions.state !== "none") return false
       const messages = normalizeMessages(await this.ctx.session.context({ sessionID: input.session }))
       if (latestSubmission(messages) !== input.beforeSubmission) return false
+      // Conversation-only revert: the failed turn's file edits stay in the
+      // shared workspace for the retry to inspect, instead of being silently
+      // rolled back (and possibly clobbering intervening manual edits).
       await revert.stage({
         sessionID: input.session,
         messageID: input.beforeSubmission,
-        files: true,
+        files: false,
       })
       try {
         await revert.commit({ sessionID: input.session })

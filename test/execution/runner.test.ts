@@ -872,6 +872,52 @@ nodes:
     expect(native.prompts).toHaveLength(2)
   })
 
+  it("keeps revision and interruption diagnostic stable while awaiting manual retry", async () => {
+    const done = { outcome: "done", summary: "done", feedback: "", evidence: [] }
+    const { store, runner } = setup((_input, call) => call === 1 ? { outcome: "interrupted" } : { report: done })
+    const run = await createRun(store, {}, single)
+    await runner.start("prj_1", run.runID)
+    const blocked = await waitForRun(store, "prj_1", run.runID, (item) => item.blocker?.type === "node_interrupted")
+    // Let several poll cycles observe the interrupted step again: identical
+    // observations must not re-apply updates (revision growth) or drop the
+    // interruption diagnostic written by the recovery checkpoint.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const settled = await store.getRun("prj_1", run.runID)
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const later = await store.getRun("prj_1", run.runID)
+    expect(later?.revision).toBe(settled?.revision)
+    expect(later?.revision).toBeGreaterThanOrEqual(blocked.revision)
+    const step = await store.getStep("prj_1", run.runID, blocked.blocker!.stepID!)
+    expect(step?.status).toBe("interrupted")
+    expect(step?.interruption).toBeDefined()
+  })
+
+  it("blocks a fixable provider failure for manual resume and re-executes the same node", async () => {
+    const done = { outcome: "done", summary: "recovered after provider fix", feedback: "", evidence: [] }
+    const { store, native, runner } = setup((_input, call) => call === 1 ?
+      { outcome: "failed", usage } : { report: done, usage })
+    const inspect = native.inspect.bind(native)
+    vi.spyOn(native, "inspect").mockImplementation(async (session) => {
+      const snapshot = await inspect(session)
+      return snapshot.state === "failed" ?
+        { ...snapshot, error: { message: "Key limit exceeded (total limit)", type: "provider.auth" } } : snapshot
+    })
+    const run = await createRun(store, {}, single)
+    await runner.start("prj_1", run.runID)
+    // A provider failure the user can fix must not terminally fail the run:
+    // it blocks for manual resume with the active step retained.
+    const blocked = await waitForRun(store, "prj_1", run.runID, (item) => item.blocker?.type === "node_interrupted")
+    expect(blocked.status).toBe("blocked")
+    const failedStep = await store.getStep("prj_1", run.runID, blocked.blocker!.stepID!)
+    expect(failedStep?.interruption).toMatchObject({ cause: "provider_failure" })
+    // After the user fixes the model/provider configuration, resume
+    // re-executes the same node as a fresh attempt.
+    await runner.resume("prj_1", run.runID, blocked.revision, "retry-provider-fix", true)
+    const final = await waitForRun(store, "prj_1", run.runID, (item) => item.status === "completed")
+    expect(native.prompts.map((prompt) => prompt.nodeID)).toEqual(["developer", "developer"])
+    expect(final.steps.map((step) => step.status)).toEqual(["abandoned", "completed"])
+  })
+
   it("excludes verified permission waiting and enforces the seven-day wall limit", async () => {
     const { store, native, runner, advanceTime } = setup(() => ({ pendingPermission: true }))
     const run = await createRun(store, { deadlineAt: 3_000 }, single)
@@ -1744,6 +1790,23 @@ nodes:
     expect(cancelled?.activeStep?.sessionID).toBe(active.activeStep!.sessionID)
     expect(cancelled?.blocker?.message).toMatch(/could not be confirmed stopped/)
     expect(step).toMatchObject({ status: "ambiguous", error: { code: "native_cleanup_unconfirmed" }, usage, audit })
+  })
+
+  it("keeps revision stable while cancellation remains unconfirmed", async () => {
+    const { store, runner } = setup(() => ({ delayMs: 10_000, usage, audit }), { cancelAcceptedWithoutStopping: true })
+    const run = await createRun(store, {}, single)
+    await runner.start("prj_1", run.runID)
+    const active = await waitForRun(store, "prj_1", run.runID, (item) => item.activeStep !== null)
+    await runner.cancel("prj_1", run.runID, active.revision, "cancel-unconfirmed-stable")
+    // Terminal cleanup re-runs every poll while the stop is unconfirmed;
+    // unchanged settlements must not re-apply updates (revision growth).
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const settled = await store.getRun("prj_1", run.runID)
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const later = await store.getRun("prj_1", run.runID)
+    expect(later?.status).toBe("cancelled")
+    expect(later?.revision).toBe(settled?.revision)
+    expect(later?.blocker?.message).toMatch(/could not be confirmed stopped/u)
   })
 
   it("keeps uncontrolled execution visible when cancellation is rejected", async () => {

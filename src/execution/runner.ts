@@ -299,6 +299,27 @@ function emptyAudit(): StepRecord["audit"] {
   return { toolCalls: [], mutatingToolCalls: 0 }
 }
 
+/**
+ * Key-order-independent JSON equality. Stored records come back from schema
+ * parsing (schema field order) while freshly built drafts use literal order,
+ * so plain JSON.stringify comparison never matches semantically equal
+ * records and the no-progress guards below would re-apply identical updates
+ * on every poll, incrementing the run revision forever.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === undefined) return "undefined"
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null"
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right))
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`
+}
+
+function sameRecord(left: unknown, right: unknown): boolean {
+  return canonicalJson(left) === canonicalJson(right)
+}
+
 function mergedAccounting(
   existing: StepRecord | undefined,
   observation: NativeObservation | undefined,
@@ -1756,7 +1777,11 @@ export class WorkflowRunner {
     if (branch.blocker?.type === "node_interrupted" && !active.retryAuthorized) {
       const snapshot = await this.inspect(active)
       if (snapshot?.state !== "succeeded") return snapshot === undefined ? undefined : {
-          type: "blocked", blocker: branch.blocker, observation: snapshot,
+          type: "blocked", blocker: branch.blocker,
+          // Scope cumulative shared-session accounting to this step's delta,
+          // exactly like the main observation path below; the raw snapshot
+          // would attribute the whole session's totals to this step.
+          observation: isSingleMode(run) ? this.sharedDelta(snapshot, active) : snapshot,
         }
     }
     if (active.stopRequestedAt !== undefined &&
@@ -1847,10 +1872,36 @@ export class WorkflowRunner {
       }
       case "failed": {
         const retryable = snapshot.error?.retryAfterMs !== undefined || snapshot.interruption?.retryable === true
-        if (!retryable) return { type: "failed", observation: snapshot, failure: {
-          code: "native_failure", message: errorMessage(snapshot.error?.message, "native agent execution failed"),
-          nodeID, stepID, nativeErrorType: snapshot.error?.type,
-        }, ...(snapshot.error?.retryAfterMs === undefined ? {} : { retryAfterMs: snapshot.error.retryAfterMs }) }
+        if (!retryable) {
+          // A provider failure the user can fix (credentials, quota, token
+          // limit, unavailable model) must not terminally fail the run: the
+          // user repairs the configuration, then resumes and the same node
+          // is re-executed from its checkpoint. Block for manual resume
+          // instead, keeping the active step for the resume machinery.
+          const errorType = snapshot.error?.type ?? snapshot.interruption?.type
+          const providerFixable = errorType?.startsWith("provider.") === true ||
+            snapshot.interruption?.cause === "provider_failure"
+          if (providerFixable) {
+            const facts = this.recoveryFacts(run, active, snapshot, permissions.state, {
+              cause: "provider_failure", confidence: "confirmed", source: "adapter",
+              message: errorMessage(snapshot.error?.message ?? snapshot.interruption?.message, "provider failure"),
+              ...(errorType === undefined ? {} : { nativeErrorType: errorType }),
+            })
+            return {
+              type: "recovery",
+              blocker: {
+                type: "node_interrupted",
+                message: `node "${nodeID}" failed with a provider error (${errorType ?? "provider failure"}); fix the model or provider configuration and resume with explicit confirmation to retry it`,
+                since: this.now(), nodeID, stepID,
+              },
+              observation: snapshot, recovery: facts,
+            }
+          }
+          return { type: "failed", observation: snapshot, failure: {
+            code: "native_failure", message: errorMessage(snapshot.error?.message, "native agent execution failed"),
+            nodeID, stepID, nativeErrorType: snapshot.error?.type,
+          }, ...(snapshot.error?.retryAfterMs === undefined ? {} : { retryAfterMs: snapshot.error.retryAfterMs }) }
+        }
         const facts = this.recoveryFacts(run, active, snapshot, permissions.state, {
           cause: "transient_provider_failure", confidence: "confirmed", source: "adapter",
           message: errorMessage(snapshot.error?.message ?? snapshot.interruption?.message, "transient provider failure"),
@@ -2190,9 +2241,13 @@ export class WorkflowRunner {
           ...stepRecord(run, active, observation.observation, existing),
           completedAt: existing?.completedAt ?? this.now(),
           status: observation.blocker.type === "node_interrupted" ? "interrupted" : "ambiguous",
+          // Re-observing an already diagnosed interruption must not clobber
+          // the diagnostic that manual resume relies on.
+          ...(observation.blocker.type === "node_interrupted" && existing?.interruption !== undefined
+            ? { interruption: existing.interruption } : {}),
         }
         if (branch.blocker?.type === observation.blocker.type && branch.blocker.message === observation.blocker.message &&
-            JSON.stringify(existing) === JSON.stringify(step)) return false
+            sameRecord(existing, step)) return false
         await this.store.putStep(projectID, step)
         if (observation.blocker.type === "node_interrupted") this.invocations.unregister(active.sessionID, active.promptMessageID)
         if (observation.blocker.type === "node_interrupted" && run.status === "pausing") {
@@ -2461,10 +2516,10 @@ export class WorkflowRunner {
         blocker.since = previousBlocker.since
       }
       if (record.status === "ambiguous" && existing?.completedAt !== undefined) record.completedAt = existing.completedAt
-      const changed = JSON.stringify(existing) !== JSON.stringify(record)
+      const changed = !sameRecord(existing, record)
       if (changed) await this.store.putStep(run.project.id, record)
       if (record.status === "completed" && record.result !== undefined) await this.recordMemoryReport(run, record)
-      return { record, blocker, changed: changed || JSON.stringify(previousBlocker) !== JSON.stringify(blocker) }
+      return { record, blocker, changed: changed || !sameRecord(previousBlocker, blocker) }
     }))
     const records = settled.map((item) => item.record)
     const cleanupResolved = allConfirmed && settled.every((item) => item.blocker === undefined)

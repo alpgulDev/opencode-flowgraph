@@ -371,7 +371,8 @@ per node. Sharing the conversation keeps the provider's prompt-cache prefix
   previous step on the session ended `failed`, `interrupted`, or
   `abandoned` and the adapter advertises `sessions.revertConversation`, the
   engine first asks it to revert the conversation to before that attempt
-  (stage + commit, file snapshot restored, removal verified by inspection);
+  (stage + commit, conversation-only so the attempt's file edits stay in the
+  workspace, removal verified by inspection);
   the adapter refuses unless the attempt is still the latest submission,
   the session is idle and permission-free — otherwise admission continues
   on the quiescent session as-is.
